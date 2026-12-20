@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report an unexpected problem, crash, or broken behavior
+type: Bug
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the Bug
+      description: A clear and concise description of what went wrong.
+      placeholder: Clicking "Save Settings" throws a 500 error when the bio field contains emojis.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps so a developer can reliably recreate the issue.
+      value: |
+        1. Go to '...'
+        2. Click on '...'
+        3. Enter '...'
+        4. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-vs-actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What should have happened, and what actually happened?
+      placeholder: |
+        **Expected:** Settings save and show a green confirmation toast.
+        **Actual:** Page freezes and console logs `ERR_INVALID_CHAR`.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Impact / Severity
+      options:
+        - Low (Minor visual issue or easy workaround exists)
+        - Medium (Feature degraded, affects some workflows)
+        - High (Core feature broken, no workaround)
+        - Critical (System down, security vulnerability, or data loss)
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & Logs
+      description: Paste relevant stack traces, screenshots, browser/OS versions, or commit SHA.
+      placeholder: |
+        - OS / Browser: macOS 15 / Chrome 131
+        - Version / Environment: Production (v2.4.1)
+    validations:
+      required: false

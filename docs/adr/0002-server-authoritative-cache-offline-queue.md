@@ -1,0 +1,3 @@
+# Server-authoritative cache with offline write queue
+
+Every operation (send, delete, move, flag, draft save) is a real server-side API call, so state stays consistent across webmail/mobile/desktop. The local store is a Cache that is never authoritative: it is rebuilt from the provider and loses every conflict. When offline, actions apply locally immediately and are replayed as Queued Operations in order when connectivity returns, surviving restarts. Trade-off: we accept conflict-resolution complexity and eventual divergence windows (competitors' sync bugs come from weaker local stores, but a server-wins policy keeps correctness simple and predictable for a single-user app).

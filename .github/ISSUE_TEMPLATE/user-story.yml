@@ -1,0 +1,40 @@
+name: User Story
+description: A feature or capability written from the end-user's perspective
+title: "As a <user>, I want <goal>"
+type: User Story
+labels: ["story"]
+body:
+  - type: textarea
+    id: story
+    attributes:
+      label: User Story
+      description: Describe the feature from the perspective of the person benefiting from it.
+      value: |
+        **As a** [type of user, e.g., workspace admin]
+        **I want** [an action or capability]
+        **So that** [expected benefit or value]
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance Criteria
+      description: Define the exact conditions required for this story to be accepted.
+      value: |
+        - [ ] **Given** [initial context], **When** [action is taken], **Then** [expected outcome]
+        - [ ] **Given** [edge case or error state], **When** [action is taken], **Then** [graceful fallback occurs]
+        - [ ] Unit and integration tests cover the new behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: design-links
+    attributes:
+      label: Design, Mockups & Technical Notes
+      description: Link Figma frames, API specs, or parent Epic context.
+      placeholder: |
+        - Figma: [Link]
+        - Parent Epic: #
+    validations:
+      required: false

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & General Ideas
+    url: https://github.com/pasi8787/inventory-mcp/discussions
+    about: Please ask general questions or brainstorm early ideas in Discussions before opening an issue.

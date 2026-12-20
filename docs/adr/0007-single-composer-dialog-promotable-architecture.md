@@ -1,0 +1,3 @@
+# Compose UI: one Gmail-style dialog in v1, architected for later multi-window promotion
+
+Independent resizable composer windows were judged the better end-state (users can keep reading mail while composing) but cost more in v1: multiple focus lifecycles, per-window tray/minimize interactions, and toast-to-window mapping for the undo-send window. v1 therefore uses a single Gmail-style large dialog, one composer at a time. To keep the later promotion to (b) cheap, the composer is a self-contained view+state module that never reaches into main-window state — it is already forced to be standalone by crash-recoverable drafts (server-side Drafts). Promoting it later is a shell change (which window hosts it), not a rewrite.

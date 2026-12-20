@@ -1,0 +1,31 @@
+name: Feature or Idea Request
+description: Propose a new idea, enhancement, or functionality
+type: Request
+labels: ["request"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Pain Point
+      description: Start with the problem, not the solution. What are you trying to achieve, and where are you getting stuck?
+      placeholder: I'm always frustrated when I have to manually re-enter my filter settings every time I reload the dashboard...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the functionality or workflow you would like to see.
+      placeholder: Persist active table filters in the URL query string so views can be bookmarked and shared.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Have you tried any workarounds or alternative tools to solve this?
+      placeholder: Currently exporting data to Excel and filtering there, which takes ~15 minutes daily.
+    validations:
+      required: false

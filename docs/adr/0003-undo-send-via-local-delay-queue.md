@@ -1,0 +1,3 @@
+# Undo-send implemented as a local delayed-send queue
+
+Neither the Gmail API nor Microsoft Graph offers a native server-side undo window, so every send is intercepted into a local delayed queue (configurable 5–120 s, default 30 s); expiry hands the message to the provider, and cancellation returns it to Draft state. Trade-off: all sends are delayed even when the user never uses undo, and the queue must survive crashes (a pending send is completed or returned to Drafts, never silently lost). The alternative — immediate send with no recall — was rejected because the user explicitly wants undo-send.

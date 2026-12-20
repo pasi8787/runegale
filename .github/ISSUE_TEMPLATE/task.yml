@@ -1,0 +1,34 @@
+name: Task
+description: A specific piece of technical work, chore, or sub-issue
+type: Task
+labels: ["task"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What needs to be done?
+      description: Provide clear, actionable details for the engineer picking up this task.
+      placeholder: Upgrade PostgreSQL driver to v16 and verify connection pooling behavior...
+    validations:
+      required: true
+
+  - type: textarea
+    id: checklist
+    attributes:
+      label: Implementation Checklist
+      description: Break down the steps required to complete this work.
+      value: |
+        - [ ] Implement changes
+        - [ ] Add or update automated tests
+        - [ ] Update internal/external docs if applicable
+    validations:
+      required: true
+
+  - type: input
+    id: dependencies
+    attributes:
+      label: Related Issues or Blockers
+      description: Reference any parent User Story or blocking issues (e.g., Blocked by #42).
+      placeholder: "Part of #12"
+    validations:
+      required: false

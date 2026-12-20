@@ -1,0 +1,41 @@
+name: Epic
+description: High-level tracking issue representing a large feature or strategic goal
+type: Epic
+labels: ["epic"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to define a major initiative that spans multiple User Stories or sprints. Once created, link child User Stories as **Sub-issues**.
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Objective & Business Value
+      description: What problem are we solving, and why does this matter now?
+      placeholder: Enable teams to export analytics reports in CSV and PDF formats to reduce manual data entry...
+    validations:
+      required: true
+
+  - type: textarea
+    id: success-metrics
+    attributes:
+      label: Success Metrics / Definition of Done
+      description: How will we measure success once all sub-issues are completed?
+      value: |
+        - [ ] All child User Stories completed and verified in staging
+        - [ ] Documentation and release notes updated
+        - [ ] Key metric target achieved (e.g., <2s export generation time)
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope & Non-Goals
+      description: Explicitly state what is included and what is out of scope for this phase.
+      placeholder: |
+        **In Scope:** CSV & PDF exports for Admins.
+        **Out of Scope:** Scheduled email exports (deferred to Phase 2).
+    validations:
+      required: false
