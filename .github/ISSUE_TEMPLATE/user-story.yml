@@ -31,10 +31,11 @@ body:
   - type: textarea
     id: design-links
     attributes:
-      label: Design, Mockups & Technical Notes
-      description: Link Figma frames, API specs, or parent Epic context.
+      label: Design & Technical Notes
+      description: Link relevant API specs, design specs, or add technical notes.
       placeholder: |
-        - Figma: [Link]
-        - Parent Epic: #
+        - API spec: [Link]
+        - Design spec: [Link]
+        - Technical notes:
     validations:
       required: false
