@@ -2,3 +2,12 @@
 name = "runegale-gmail"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+base64 = "0.23"
+rand = "0.9"
+sha2 = "0.11"
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread"] }
