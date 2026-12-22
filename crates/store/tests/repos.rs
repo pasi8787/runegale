@@ -1,0 +1,277 @@
+use rusqlite::Connection;
+use runegale_domain::{Account, AccountStatus, Provider};
+use runegale_store::{
+    open_db, AccountRepo, LabelRecord, LabelRepo, MessageLabelRepo, MessageRecord, MessageRepo,
+    PageCursor, ParseStatus, PartRecord, PartRepo, RawState, SyncStateRepo, ThreadRecord,
+    ThreadRepo,
+};
+
+struct TempDb {
+    #[expect(dead_code, reason = "owns the TempDir for the test's lifetime")]
+    dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl TempDb {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runegale.sqlite3");
+        Self { dir, path }
+    }
+}
+
+fn setup() -> (TempDb, Connection) {
+    let db = TempDb::new();
+    let conn = open_db(&db.path).expect("open_db");
+    (db, conn)
+}
+
+fn seed_account(conn: &Connection, id: &str) {
+    AccountRepo::upsert(
+        conn,
+        &Account {
+            id: id.to_string(),
+            provider: Provider::Gmail,
+            email: format!("{id}@example.com"),
+            display_name: id.to_uppercase(),
+            status: AccountStatus::UpToDate,
+        },
+    )
+    .expect("seed account");
+}
+
+fn seed_thread(conn: &Connection, account_id: &str, id: &str, latest_date_ms: i64) {
+    ThreadRepo::upsert(
+        conn,
+        &ThreadRecord {
+            id: id.to_string(),
+            account_id: account_id.to_string(),
+            provider_thread_id: format!("prov-{id}"),
+            subject: format!("Subject {id}"),
+            snippet: format!("Snippet {id}"),
+            latest_date_ms,
+        },
+    )
+    .expect("seed thread");
+}
+
+fn seed_message(conn: &Connection, account_id: &str, thread_id: &str, provider_id: &str, date_ms: i64) -> i64 {
+    MessageRepo::upsert(
+        conn,
+        &MessageRecord {
+            account_id: account_id.to_string(),
+            thread_id: thread_id.to_string(),
+            provider_message_id: provider_id.to_string(),
+            subject: format!("Re: {provider_id}"),
+            senders: vec!["alice@example.com".to_string()],
+            date_ms,
+            snippet: "snippet".to_string(),
+            raw: None,
+            raw_state: RawState::Absent,
+            parse_status: ParseStatus::Pending,
+        },
+    )
+    .expect("seed message")
+}
+
+#[test]
+fn thread_list_orders_by_latest_date_desc() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    seed_thread(&conn, "acc-1", "thr-old", 1_000);
+    seed_thread(&conn, "acc-1", "thr-new", 3_000);
+    seed_thread(&conn, "acc-1", "thr-mid", 2_000);
+
+    let list = ThreadRepo::list(&conn, "acc-1", 10, None).expect("list threads");
+    let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["thr-new", "thr-mid", "thr-old"]);
+}
+
+#[test]
+fn unread_count_reflects_unread_label_membership() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    seed_thread(&conn, "acc-1", "thr-1", 2_000);
+    seed_message(&conn, "acc-1", "thr-1", "gmsg-1", 2_000);
+    seed_message(&conn, "acc-1", "thr-1", "gmsg-2", 1_000);
+
+    let thread = ThreadRepo::get(&conn, "acc-1", "prov-thr-1")
+        .expect("get thread")
+        .expect("thread exists");
+    assert_eq!(thread.unread_count, 0, "no UNREAD membership means no badge source");
+    let messages = MessageRepo::list_by_thread(&conn, "thr-1").expect("list messages");
+    assert!(messages.iter().all(|m| !m.unread));
+
+    LabelRepo::upsert(
+        &conn,
+        &LabelRecord {
+            id: "lbl-unread".to_string(),
+            account_id: "acc-1".to_string(),
+            provider_label_id: LabelRepo::UNREAD_PROVIDER_LABEL_ID.to_string(),
+            name: "UNREAD".to_string(),
+            kind: "system".to_string(),
+        },
+    )
+    .expect("upsert unread label");
+
+    MessageLabelRepo::add(&conn, "acc-1", "gmsg-1", "lbl-unread").expect("add UNREAD to gmsg-1");
+    let messages = MessageRepo::list_by_thread(&conn, "thr-1").expect("list messages");
+    let gmsg1 = messages.iter().find(|m| m.provider_message_id == "gmsg-1").expect("gmsg-1");
+    let gmsg2 = messages.iter().find(|m| m.provider_message_id == "gmsg-2").expect("gmsg-2");
+    assert!(gmsg1.unread);
+    assert!(!gmsg2.unread);
+    let thread = ThreadRepo::get(&conn, "acc-1", "prov-thr-1")
+        .expect("get thread")
+        .expect("thread exists");
+    assert_eq!(thread.unread_count, 1, "badge fires at unread_count >= 1");
+
+    MessageLabelRepo::add(&conn, "acc-1", "gmsg-2", "lbl-unread").expect("add UNREAD to gmsg-2");
+    let thread = ThreadRepo::get(&conn, "acc-1", "prov-thr-1")
+        .expect("get thread")
+        .expect("thread exists");
+    assert_eq!(thread.unread_count, 2);
+
+    MessageLabelRepo::remove(&conn, "acc-1", "gmsg-1", "lbl-unread").expect("remove UNREAD");
+    MessageLabelRepo::remove(&conn, "acc-1", "gmsg-2", "lbl-unread").expect("remove UNREAD");
+    let messages = MessageRepo::list_by_thread(&conn, "thr-1").expect("list messages");
+    assert!(messages.iter().all(|m| !m.unread));
+    let thread = ThreadRepo::get(&conn, "acc-1", "prov-thr-1")
+        .expect("get thread")
+        .expect("thread exists");
+    assert_eq!(thread.unread_count, 0, "0 unread means no badge");
+}
+
+#[test]
+fn message_upsert_is_idempotent_on_replay() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    seed_thread(&conn, "acc-1", "thr-1", 2_000);
+
+    let record = MessageRecord {
+        account_id: "acc-1".to_string(),
+        thread_id: "thr-1".to_string(),
+        provider_message_id: "gmsg-replay".to_string(),
+        subject: "First pass".to_string(),
+        senders: vec!["alice@example.com".to_string()],
+        date_ms: 2_000,
+        snippet: "first".to_string(),
+        raw: Some(b"raw mime".to_vec()),
+        raw_state: RawState::Stored,
+        parse_status: ParseStatus::Parsed,
+    };
+    let first_id = MessageRepo::upsert(&conn, &record).expect("first upsert");
+
+    let replay = MessageRecord {
+        subject: "Second pass".to_string(),
+        snippet: "second".to_string(),
+        ..record.clone()
+    };
+    let second_id = MessageRepo::upsert(&conn, &replay).expect("replay upsert");
+
+    assert_eq!(first_id, second_id, "replay must not create a second row");
+    let messages = MessageRepo::list_by_thread(&conn, "thr-1").expect("list messages");
+    assert_eq!(messages.len(), 1, "same Gmail id twice leaves exactly one row");
+    assert_eq!(messages[0].subject, "Second pass");
+    assert_eq!(messages[0].raw_state, RawState::Stored);
+    assert_eq!(messages[0].parse_status, ParseStatus::Parsed);
+}
+
+#[test]
+fn thread_list_pagination_cursor_returns_next_page() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    for (id, date) in [
+        ("thr-5", 5_000),
+        ("thr-4", 4_000),
+        ("thr-3", 3_000),
+        ("thr-2", 2_000),
+        ("thr-1", 1_000),
+    ] {
+        seed_thread(&conn, "acc-1", id, date);
+    }
+
+    let mut collected: Vec<String> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = ThreadRepo::list(&conn, "acc-1", 2, cursor.as_ref())
+            .expect("list page");
+        if page.is_empty() {
+            break;
+        }
+        let last = page.last().expect("non-empty page");
+        cursor = Some(PageCursor {
+            latest_date_ms: last.latest_date_ms,
+            thread_id: last.id.clone(),
+        });
+        collected.extend(page.into_iter().map(|t| t.id));
+    }
+
+    assert_eq!(collected, ["thr-5", "thr-4", "thr-3", "thr-2", "thr-1"]);
+
+    let single = ThreadRepo::list(&conn, "acc-1", 1, None).expect("first page");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].id, "thr-5");
+}
+
+#[test]
+fn part_and_label_repos_round_trip() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    seed_thread(&conn, "acc-1", "thr-1", 2_000);
+    let message_id = seed_message(&conn, "acc-1", "thr-1", "gmsg-1", 2_000);
+
+    PartRepo::upsert(
+        &conn,
+        &PartRecord {
+            id: "part-1".to_string(),
+            message_id: message_id.to_string(),
+            mime_type: "text/plain".to_string(),
+            part_order: 0,
+            body: "inline body".to_string(),
+            is_attachment: false,
+            file_name: None,
+        },
+    )
+    .expect("upsert inline part");
+    PartRepo::upsert(
+        &conn,
+        &PartRecord {
+            id: "part-2".to_string(),
+            message_id: message_id.to_string(),
+            mime_type: "application/pdf".to_string(),
+            part_order: 1,
+            body: String::new(),
+            is_attachment: true,
+            file_name: Some("report.pdf".to_string()),
+        },
+    )
+    .expect("upsert attachment");
+
+    let parts = PartRepo::list_by_message(&conn, message_id).expect("list parts");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].body, "inline body");
+    assert!(!parts[0].is_attachment);
+    assert!(parts[1].is_attachment);
+    assert_eq!(parts[1].file_name.as_deref(), Some("report.pdf"));
+
+    LabelRepo::upsert(
+        &conn,
+        &LabelRecord {
+            id: "lbl-inbox".to_string(),
+            account_id: "acc-1".to_string(),
+            provider_label_id: "INBOX".to_string(),
+            name: "Inbox".to_string(),
+            kind: "system".to_string(),
+        },
+    )
+    .expect("upsert label");
+    let label = LabelRepo::get_by_provider_id(&conn, "acc-1", "INBOX")
+        .expect("get label")
+        .expect("label exists");
+    assert_eq!(label.name, "Inbox");
+
+    let state = SyncStateRepo::ensure(&conn, "acc-1").expect("ensure sync state");
+    assert_eq!(state.account_id, "acc-1");
+    assert!(state.history_id.is_none());
+    assert_eq!(state.progress_json, "{}");
+}

@@ -2594,7 +2594,9 @@ version = "0.1.0"
 name = "runegale-store"
 version = "0.1.0"
 dependencies = [
+ "runegale-domain",
  "rusqlite",
+ "serde_json",
  "tempfile",
 ]
 
