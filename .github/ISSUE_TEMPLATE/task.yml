@@ -23,12 +23,3 @@ body:
         - [ ] Update internal/external docs if applicable
     validations:
       required: true
-
-  - type: input
-    id: dependencies
-    attributes:
-      label: Related Issues or Blockers
-      description: Reference any parent User Story or blocking issues (e.g., Blocked by #42).
-      placeholder: "Part of #12"
-    validations:
-      required: false
