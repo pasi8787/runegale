@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use runegale_store::open_db;
 
 struct TempDb {
+    #[expect(dead_code, reason = "owns the TempDir for the test's lifetime")]
     dir: tempfile::TempDir,
     path: std::path::PathBuf,
 }
