@@ -90,19 +90,56 @@ async fn listener_surfaces_other_provider_errors() {
 }
 
 #[tokio::test]
-async fn listener_times_out_and_cancel_stops_it() {
-    {
-        let receiver =
-            CallbackReceiver::bind(None, Duration::from_millis(50)).expect("bind on 127.0.0.1");
-        let port = receiver.port();
-        let outcome = receiver.wait("expected-state").await;
-        drop(receiver);
-        assert!(matches!(outcome, Err(LoopbackError::TimedOut)));
-        // The deadline elapsing must release the socket so the port is free again.
-        std::net::TcpListener::bind(("127.0.0.1", port))
-            .expect("timed-out listener must release its port");
-    }
+async fn listener_times_out_when_no_callback_arrives() {
+    let receiver =
+        CallbackReceiver::bind(None, Duration::from_millis(50)).expect("bind on 127.0.0.1");
+    let port = receiver.port();
+    let outcome = receiver.wait("expected-state").await;
+    drop(receiver);
+    assert!(matches!(outcome, Err(LoopbackError::TimedOut)));
+    // The deadline elapsing must release the socket so the port is free again.
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("timed-out listener must release its port");
+}
 
+#[tokio::test]
+async fn cancel_before_wait_is_not_missed() {
+    let receiver =
+        CallbackReceiver::bind(None, Duration::from_secs(60)).expect("bind on 127.0.0.1");
+    receiver.cancel();
+    assert!(receiver.is_cancelled());
+
+    let outcome = receiver.wait("expected-state").await;
+    assert!(matches!(outcome, Err(LoopbackError::Cancelled)));
+
+    let port = receiver.port();
+    drop(receiver);
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("cancelled listener must release its port");
+}
+
+#[tokio::test]
+async fn post_accept_stall_times_out() {
+    let receiver =
+        CallbackReceiver::bind(None, Duration::from_millis(50)).expect("bind on 127.0.0.1");
+    let port = receiver.port();
+
+    // Connect but never send a request: the deadline must still fire after accept.
+    let stall = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect must succeed");
+    let outcome = receiver.wait("expected-state").await;
+    assert!(matches!(outcome, Err(LoopbackError::TimedOut)));
+    drop(stall);
+
+    let port = receiver.port();
+    drop(receiver);
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("timed-out listener must release its port");
+}
+
+#[tokio::test]
+async fn post_accept_cancel_returns_cancelled() {
     let receiver = Arc::new(
         CallbackReceiver::bind(None, Duration::from_secs(60)).expect("bind on 127.0.0.1"),
     );
@@ -110,13 +147,17 @@ async fn listener_times_out_and_cancel_stops_it() {
 
     let waiter = Arc::clone(&receiver);
     let handle = tokio::spawn(async move { waiter.wait("expected-state").await });
-    tokio::task::yield_now().await;
 
+    // Connect and stay silent, then cancel: cancel must win over the stalled request.
+    let stall = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect must succeed");
+    tokio::time::sleep(Duration::from_millis(50)).await;
     receiver.cancel();
-    assert!(receiver.is_cancelled());
 
     let outcome = handle.await.expect("waiter task must finish");
     assert!(matches!(outcome, Err(LoopbackError::Cancelled)));
+    drop(stall);
 
     drop(receiver);
     std::net::TcpListener::bind(("127.0.0.1", port))

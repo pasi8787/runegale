@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LOOPBACK_HOST: &str = "127.0.0.1";
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 
@@ -43,6 +43,8 @@ pub struct CallbackReceiver {
     timeout: Duration,
     cancelled: AtomicBool,
     cancel_tx: watch::Sender<bool>,
+    // Keeps a receiver alive so cancel() before wait() still updates the watch value.
+    _cancel_keepalive: watch::Receiver<bool>,
 }
 
 impl CallbackReceiver {
@@ -51,13 +53,14 @@ impl CallbackReceiver {
         let bound_port = std_listener.local_addr()?.port();
         std_listener.set_nonblocking(true)?;
         let listener = TcpListener::from_std(std_listener)?;
-        let (cancel_tx, _) = watch::channel(false);
+        let (cancel_tx, cancel_keepalive) = watch::channel(false);
         Ok(Self {
             listener,
             port: bound_port,
             timeout,
             cancelled: AtomicBool::new(false),
             cancel_tx,
+            _cancel_keepalive: cancel_keepalive,
         })
     }
 
@@ -82,21 +85,26 @@ impl CallbackReceiver {
         let mut cancel_rx = self.cancel_tx.subscribe();
         let deadline = tokio::time::sleep(self.timeout);
         tokio::pin!(deadline);
-        tokio::select! {
-            accepted = self.listener.accept() => {
-                let (mut stream, _peer) = accepted.map_err(LoopbackError::Io)?;
-                let result = handle_connection(&mut stream, expected_state).await;
-                let success = result.is_ok();
-                respond(&mut stream, success).await;
-                result
-            }
-            _ = &mut deadline => Err(LoopbackError::TimedOut),
-            _ = wait_for_cancel(&mut cancel_rx) => Err(LoopbackError::Cancelled),
-        }
+        let (mut stream, _peer) = tokio::select! {
+            accepted = self.listener.accept() => accepted.map_err(LoopbackError::Io)?,
+            _ = &mut deadline => return Err(LoopbackError::TimedOut),
+            _ = wait_for_cancel(&mut cancel_rx) => return Err(LoopbackError::Cancelled),
+        };
+        let result = tokio::select! {
+            result = handle_connection(&mut stream, expected_state) => result,
+            _ = &mut deadline => return Err(LoopbackError::TimedOut),
+            _ = wait_for_cancel(&mut cancel_rx) => return Err(LoopbackError::Cancelled),
+        };
+        let success = result.is_ok();
+        respond(&mut stream, success).await;
+        result
     }
 }
 
 async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
     while cancel_rx.changed().await.is_ok() {
         if *cancel_rx.borrow_and_update() {
             return;
