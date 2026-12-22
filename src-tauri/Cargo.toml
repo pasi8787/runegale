@@ -1,0 +1,11 @@
+[package]
+name = "runegale"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-opener = "2.7.3"

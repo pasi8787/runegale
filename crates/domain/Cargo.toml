@@ -1,0 +1,4 @@
+[package]
+name = "runegale-domain"
+version.workspace = true
+edition.workspace = true

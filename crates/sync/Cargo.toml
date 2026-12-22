@@ -1,0 +1,4 @@
+[package]
+name = "runegale-sync"
+version.workspace = true
+edition.workspace = true

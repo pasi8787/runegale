@@ -1,0 +1,4 @@
+[package]
+name = "runegale-gmail"
+version.workspace = true
+edition.workspace = true
