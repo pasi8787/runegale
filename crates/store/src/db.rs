@@ -1,0 +1,42 @@
+use std::path::Path;
+
+use rusqlite::{Connection, params};
+
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_init", include_str!("../migrations/0001_init.sql")),
+];
+
+pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    apply_migrations(&mut conn)?;
+    Ok(conn)
+}
+
+fn apply_migrations(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY NOT NULL,
+            applied_at_ms INTEGER NOT NULL DEFAULT (strftime('%s', 'now') * 1000)
+        );",
+    )?;
+    for (name, sql) in MIGRATIONS {
+        let applied: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM schema_migrations WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        if applied {
+            continue;
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (name) VALUES (?1)",
+            params![name],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
