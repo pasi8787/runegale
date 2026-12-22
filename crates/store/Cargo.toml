@@ -1,0 +1,4 @@
+[package]
+name = "runegale-store"
+version.workspace = true
+edition.workspace = true

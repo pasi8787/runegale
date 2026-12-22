@@ -1,0 +1,4 @@
+[package]
+name = "runegale"
+version.workspace = true
+edition.workspace = true
