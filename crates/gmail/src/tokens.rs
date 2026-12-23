@@ -1,0 +1,220 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use runegale_domain::{ApiError, ApiErrorCode};
+use serde::Deserialize;
+
+use crate::oauth::{build_token_exchange_params, TOKEN_ENDPOINT};
+use crate::redact;
+use crate::vault::{StoredToken, TokenVault, VaultError};
+
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+const REFRESH_MARGIN_MS: u64 = 60_000;
+
+pub fn system_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+#[derive(Debug)]
+pub enum TokenError {
+    Vault(VaultError),
+    Transport(reqwest::Error),
+    Rejected(String),
+    InvalidGrant(ApiError),
+}
+
+impl From<VaultError> for TokenError {
+    fn from(error: VaultError) -> Self {
+        Self::Vault(error)
+    }
+}
+
+impl TokenError {
+    pub fn code(&self) -> Option<ApiErrorCode> {
+        match self {
+            Self::InvalidGrant(error) => Some(error.code()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+/// Holds the access token in memory and the refresh token in a [`TokenVault`].
+/// Refreshes proactively when fewer than 60 s of the access token remain, and
+/// can be forced after an HTTP 401 via [`TokenStore::refresh`]. A rotated
+/// refresh token replaces the vault entry.
+pub struct TokenStore<V> {
+    email: String,
+    client_id: String,
+    vault: V,
+    http: reqwest::Client,
+    token_endpoint: String,
+    clock: Clock,
+    access_token: Option<String>,
+    expires_at: Option<u64>,
+}
+
+impl<V: TokenVault> TokenStore<V> {
+    pub fn new(email: impl Into<String>, client_id: impl Into<String>, vault: V) -> Self {
+        // reqwest is compiled with rustls-no-provider, so a process-level
+        // crypto provider must be installed before the TLS connector builds.
+        // The ring provider is deprecated upstream (no post-quantum KEM);
+        // aws-lc-rs is the recommended replacement but needs cmake, which is
+        // unavailable in this build environment.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Self {
+            email: email.into(),
+            client_id: client_id.into(),
+            vault,
+            http: reqwest::Client::new(),
+            token_endpoint: TOKEN_ENDPOINT.to_owned(),
+            clock: Arc::new(system_time_ms),
+            access_token: None,
+            expires_at: None,
+        }
+    }
+
+    pub fn with_token_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.token_endpoint = endpoint.into();
+        self
+    }
+
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
+    pub async fn exchange_code(
+        &mut self,
+        code: &str,
+        code_verifier: &str,
+        redirect_uri: &str,
+    ) -> Result<String, TokenError> {
+        let params =
+            build_token_exchange_params(&self.client_id, code, code_verifier, redirect_uri);
+        let response = self.request_token(&params).await?;
+        self.apply(response, None).await
+    }
+
+    pub async fn access_token(&mut self) -> Result<String, TokenError> {
+        if let Some(token) = self.access_token.clone() {
+            let fresh = match self.expires_at {
+                Some(expires_at) => expires_at.saturating_sub(self.now()) >= REFRESH_MARGIN_MS,
+                None => true,
+            };
+            if fresh {
+                return Ok(token);
+            }
+        }
+        self.refresh().await
+    }
+
+    pub async fn refresh(&mut self) -> Result<String, TokenError> {
+        let stored = self
+            .vault
+            .load(&self.email)?
+            .ok_or(TokenError::Vault(VaultError::NoEntry))?;
+        let current_scope = stored.scope.clone();
+        let params = vec![
+            ("client_id".to_owned(), self.client_id.clone()),
+            ("refresh_token".to_owned(), stored.refresh_token),
+            ("grant_type".to_owned(), "refresh_token".to_owned()),
+        ];
+        let response = self.request_token(&params).await?;
+        self.apply(response, current_scope).await
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    async fn request_token(
+        &self,
+        params: &[(String, String)],
+    ) -> Result<TokenResponse, TokenError> {
+        tracing::debug!(
+            body = %redact::redact_form(params),
+            "token endpoint request"
+        );
+        let response = self
+            .http
+            .post(&self.token_endpoint)
+            .form(params)
+            .send()
+            .await
+            .map_err(TokenError::Transport)?;
+        let status = response.status();
+        let body = response.text().await.map_err(TokenError::Transport)?;
+        tracing::debug!(
+            status = status.as_u16(),
+            body = %redact::redact_json(&body),
+            "token endpoint response"
+        );
+        if !status.is_success() {
+            return Err(reject(status, &body));
+        }
+        serde_json::from_str(&body)
+            .map_err(|error| TokenError::Rejected(format!("malformed token response: {error}")))
+    }
+
+    async fn apply(
+        &mut self,
+        response: TokenResponse,
+        current_scope: Option<String>,
+    ) -> Result<String, TokenError> {
+        let access_token = response.access_token.clone();
+        self.expires_at = response
+            .expires_in
+            .map(|seconds| self.now().saturating_add(seconds.saturating_mul(1_000)));
+        self.access_token = Some(access_token.clone());
+        if let Some(refresh_token) = response.refresh_token {
+            let stored = StoredToken {
+                refresh_token,
+                scope: response.scope.or(current_scope),
+                obtained_at: self.now(),
+            };
+            self.vault.store(&self.email, &stored)?;
+        }
+        Ok(access_token)
+    }
+}
+
+fn reject(status: reqwest::StatusCode, body: &str) -> TokenError {
+    match serde_json::from_str::<ErrorBody>(body) {
+        Ok(parsed) if parsed.error.as_deref() == Some("invalid_grant") => {
+            let mut params = BTreeMap::new();
+            if let Some(description) = parsed.error_description {
+                params.insert("error_description".to_owned(), description);
+            }
+            TokenError::InvalidGrant(ApiError::new(ApiErrorCode::InvalidGrant, params))
+        }
+        Ok(parsed) => TokenError::Rejected(
+            parsed
+                .error
+                .unwrap_or_else(|| format!("HTTP {}", status.as_u16())),
+        ),
+        Err(_) => TokenError::Rejected(format!("HTTP {}", status.as_u16())),
+    }
+}
