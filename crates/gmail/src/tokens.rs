@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runegale_domain::{ApiError, ApiErrorCode};
 use serde::Deserialize;
@@ -12,6 +12,8 @@ use crate::vault::{StoredToken, TokenVault, VaultError};
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 const REFRESH_MARGIN_MS: u64 = 60_000;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn system_time_ms() -> u64 {
     SystemTime::now()
@@ -89,7 +91,11 @@ impl<V: TokenVault> TokenStore<V> {
             email: email.into(),
             client_id: client_id.into(),
             vault,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .build()
+                .expect("reqwest client builder only fails on invalid configuration"),
             token_endpoint: TOKEN_ENDPOINT.to_owned(),
             clock: Arc::new(system_time_ms),
             access_token: None,
