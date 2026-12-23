@@ -66,6 +66,7 @@ pub struct StubResponse {
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
     pub target: String,
+    pub headers: Vec<(String, String)>,
     pub body: String,
 }
 
@@ -135,15 +136,24 @@ async fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
     }
     let head = String::from_utf8_lossy(&head);
     let target = head.lines().next()?.split_whitespace().nth(1)?.to_owned();
+    let headers: Vec<(String, String)> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .collect();
     let content_length = head.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("content-length")
             .then(|| value.trim().parse::<usize>().ok())?
-    })?;
-    let mut body = vec![0u8; content_length];
-    stream.read_exact(&mut body).await.ok()?;
+    });
+    let mut body = vec![0u8; content_length.unwrap_or(0)];
+    if !body.is_empty() {
+        stream.read_exact(&mut body).await.ok()?;
+    }
     Some(RecordedRequest {
         target,
+        headers,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
 }

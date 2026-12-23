@@ -7,7 +7,7 @@ edition.workspace = true
 base64 = "0.23"
 keyring = { version = "4.2", features = ["v1"] }
 rand = "0.9"
-reqwest = { version = "0.13", default-features = false, features = ["form", "rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "query", "rustls-no-provider"] }
 runegale-domain = { path = "../domain" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
