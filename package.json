@@ -1,0 +1,15 @@
+{
+  "name": "runegale-dev",
+  "private": true,
+  "description": "Developer entry point: run tauri CLI from the repo root. The frontend project lives in frontend/.",
+  "scripts": {
+    "setup": "npm ci --prefix frontend",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "test": "npm --prefix frontend run test",
+    "lint": "npm --prefix frontend run lint"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}
