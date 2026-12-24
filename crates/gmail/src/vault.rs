@@ -65,7 +65,7 @@ impl TokenVault for CredentialManagerVault {
     fn store(&self, email: &str, token: &StoredToken) -> Result<(), VaultError> {
         let entry = self.entry(email)?;
         let secret = serde_json::to_string(token)
-            .map_err(|error| VaultError::Unexpected(error.to_string()))?;
+            .map_err(|_| VaultError::Unexpected("token serialization failed".to_owned()))?;
         entry.set_password(&secret)?;
         Ok(())
     }
@@ -75,7 +75,7 @@ impl TokenVault for CredentialManagerVault {
         match entry.get_password() {
             Ok(secret) => serde_json::from_str(&secret)
                 .map(Some)
-                .map_err(|error| VaultError::Unexpected(error.to_string())),
+                .map_err(|_| VaultError::Unexpected("token deserialization failed".to_owned())),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(error) => Err(error.into()),
         }

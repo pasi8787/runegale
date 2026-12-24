@@ -36,6 +36,45 @@ pub fn redact_header(name: &str, value: &str) -> String {
     }
 }
 
+/// Replaces secret-looking query parameters (`code`, `access_token`, …) in
+/// string values with [`REDACTED`], so secrets embedded under non-sensitive
+/// field names (e.g. `url="https://…/callback?code=…"`) do not reach logs.
+///
+/// Handles both `…?query` URLs and bare query strings (no `?`, no
+/// whitespace). Fragment text is preserved.
+pub fn scrub_query_secrets(value: &str) -> String {
+    if !value.contains('=') {
+        return value.to_owned();
+    }
+    match value.find('?') {
+        Some(query_start) => {
+            let (head, query) = value.split_at(query_start);
+            format!("{head}{}", scrub_query_string(&query[1..]))
+        }
+        None if !value.chars().any(char::is_whitespace) => scrub_query_string(value),
+        _ => value.to_owned(),
+    }
+}
+
+fn scrub_query_string(query: &str) -> String {
+    let (query, fragment) = match query.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (query, None),
+    };
+    let scrubbed = query
+        .split('&')
+        .map(|param| match param.split_once('=') {
+            Some((key, _)) if is_sensitive_key(key) => format!("{key}={REDACTED}"),
+            _ => param.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    match fragment {
+        Some(fragment) => format!("{scrubbed}#{fragment}"),
+        None => scrubbed,
+    }
+}
+
 pub fn headers_for_log(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
@@ -57,7 +96,7 @@ pub fn redact_form(params: &[(String, String)]) -> String {
             if is_sensitive_key(key) {
                 format!("{key}={REDACTED}")
             } else {
-                format!("{key}={value}")
+                format!("{key}={}", scrub_query_secrets(value))
             }
         })
         .collect::<Vec<_>>()
@@ -90,17 +129,25 @@ fn redact_json_value(value: &mut serde_json::Value) {
                 redact_json_value(item);
             }
         }
+        serde_json::Value::String(value) => *value = scrub_query_secrets(value),
         _ => {}
     }
 }
 
-/// Wraps a subscriber and replaces the values of fields whose names look
-/// like token material (see [`is_sensitive_key`]) with [`REDACTED`].
+/// Wraps a subscriber and redacts token material from everything it forwards.
 ///
-/// Events without sensitive field names pass through untouched. Values nested
-/// inside non-sensitive fields (e.g. a JSON body logged under `body`) are not
-/// visible to the filter; redact those at the emission site with
-/// [`redact_json`] / [`redact_form`].
+/// Field values whose names look like secrets (see [`is_sensitive_key`])
+/// become [`REDACTED`] in events and spans, and secret query parameters
+/// embedded in non-sensitive string values (e.g. `url="…?code=…"`) are
+/// scrubbed by [`scrub_query_secrets`].
+///
+/// Span field updates are filtered by field name: an update carrying a
+/// sensitive field is dropped entirely, because a `Record` can only be
+/// rebuilt against a `'static` field set, which tracing-core does not expose
+/// for existing spans. `record_follows_from` carries no values, so it passes
+/// through. Values nested inside non-sensitive structured fields (e.g. a JSON
+/// body logged under `body`) are not visible to the filter; redact those at
+/// the emission site with [`redact_json`] / [`redact_form`].
 pub struct RedactingSubscriber<S> {
     inner: S,
 }
@@ -117,10 +164,51 @@ impl<S: Subscriber> Subscriber for RedactingSubscriber<S> {
     }
 
     fn new_span(&self, span: &Attributes<'_>) -> Id {
-        self.inner.new_span(span)
+        if !span
+            .fields()
+            .iter()
+            .any(|candidate| is_sensitive_key(candidate.name()))
+        {
+            return self.inner.new_span(span);
+        }
+        let mut collector = FieldCollector::default();
+        span.record(&mut collector);
+        let redacted = field::display(REDACTED);
+        let emitted: Vec<DisplayValue<&Collected>> = collector
+            .fields
+            .iter()
+            .map(|(_, _, value)| field::display(value))
+            .collect();
+        let mut values: Vec<Option<&dyn Value>> = vec![None; span.fields().len()];
+        for ((index, name, _), emitted_value) in collector.fields.iter().zip(&emitted) {
+            let replacement: &dyn Value = if is_sensitive_key(name) {
+                &redacted
+            } else {
+                emitted_value
+            };
+            values[*index] = Some(replacement);
+        }
+        let value_set = span.fields().value_set_all(&values);
+        let rebuilt = if span.is_root() {
+            Attributes::new_root(span.metadata(), &value_set)
+        } else if let Some(parent) = span.parent() {
+            Attributes::child_of(parent.clone(), span.metadata(), &value_set)
+        } else {
+            Attributes::new(span.metadata(), &value_set)
+        };
+        self.inner.new_span(&rebuilt)
     }
 
     fn record(&self, span: &Id, values: &Record<'_>) {
+        let mut collector = FieldCollector::default();
+        values.record(&mut collector);
+        if collector
+            .fields
+            .iter()
+            .any(|(_, name, _)| is_sensitive_key(name))
+        {
+            return;
+        }
         self.inner.record(span, values)
     }
 
@@ -133,16 +221,21 @@ impl<S: Subscriber> Subscriber for RedactingSubscriber<S> {
             return;
         }
         let fields = event.metadata().fields();
-        if !fields
-            .iter()
-            .any(|candidate| is_sensitive_key(candidate.name()))
-        {
+        if fields.is_empty() {
             self.inner.event(event);
             return;
         }
-        let redacted = field::display(REDACTED);
         let mut collector = FieldCollector::default();
         event.record(&mut collector);
+        for (_, _, collected) in &mut collector.fields {
+            match collected {
+                Collected::Str(value) | Collected::Debug(value) => {
+                    *value = scrub_query_secrets(value)
+                }
+                _ => {}
+            }
+        }
+        let redacted = field::display(REDACTED);
         let emitted: Vec<DisplayValue<&Collected>> = collector
             .fields
             .iter()
@@ -167,6 +260,10 @@ impl<S: Subscriber> Subscriber for RedactingSubscriber<S> {
 
     fn exit(&self, span: &Id) {
         self.inner.exit(span)
+    }
+
+    fn try_close(&self, id: Id) -> bool {
+        self.inner.try_close(id)
     }
 }
 

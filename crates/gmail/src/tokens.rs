@@ -245,7 +245,7 @@ impl<V: TokenVault> TokenStore<V> {
             return Err(reject(status, &body));
         }
         serde_json::from_str(&body)
-            .map_err(|error| TokenError::Rejected(format!("malformed token response: {error}")))
+            .map_err(|_| TokenError::Rejected("malformed token response".to_owned()))
     }
 
     async fn apply(

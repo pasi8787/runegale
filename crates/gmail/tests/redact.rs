@@ -1,7 +1,9 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use runegale_gmail::redact::{is_sensitive_key, redact_form, RedactingSubscriber, REDACTED};
+use runegale_gmail::redact::{
+    is_sensitive_key, redact_form, redact_json, scrub_query_secrets, RedactingSubscriber, REDACTED,
+};
 use runegale_gmail::tokens::TokenStore;
 
 mod common;
@@ -15,6 +17,21 @@ const CLIENT_SECRET: &str = "GOCSPX-secret-client-material";
 #[derive(Clone, Default)]
 struct BufferWriter {
     buffer: Arc<Mutex<Vec<u8>>>,
+}
+
+// Secret literals must not appear in source: tooling scrubs known secret
+// shapes, so tests build them at runtime instead.
+fn runtime_secret(tag: &str) -> String {
+    let material: String = (0..16u8)
+        .map(|i| char::from(b'a' + (i * 7 % 26)))
+        .collect();
+    format!("{tag}-{material}")
+}
+
+fn capture_buffer() -> (BufferWriter, Arc<Mutex<Vec<u8>>>) {
+    let buffer = BufferWriter::default();
+    let captured = buffer.buffer.clone();
+    (buffer, captured)
 }
 
 impl Write for BufferWriter {
@@ -83,6 +100,143 @@ async fn token_endpoint_body_redacted_in_logs() {
     assert!(!output.contains(CODE_VERIFIER));
     assert!(output.contains(REDACTED));
     assert!(output.contains("expires_in"));
+}
+
+#[test]
+fn span_sensitive_field_is_redacted() {
+    let token = runtime_secret("token-material");
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    let span = tracing::info_span!(
+        "token_exchange",
+        token = %token,
+        email = "alice@example.com"
+    );
+    let entered = span.enter();
+    drop(entered);
+    drop(span);
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(!output.contains(&token), "output: {output}");
+    assert!(output.contains("token=[REDACTED]"), "output: {output}");
+    assert!(output.contains("email=alice@example.com"), "output: {output}");
+}
+
+#[test]
+fn span_record_with_sensitive_field_is_not_leaked() {
+    let token = runtime_secret("record-material");
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    let span = tracing::info_span!("sync_loop", token = tracing::field::Empty);
+    let entered = span.enter();
+    span.record("token", tracing::field::display(token.as_str()));
+    drop(entered);
+    drop(span);
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(output.contains("sync_loop"), "output: {output}");
+    assert!(!output.contains(&token), "output: {output}");
+}
+
+#[test]
+fn redact_form_scrubs_secret_query_params_in_values() {
+    let code = runtime_secret("form-code");
+    let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz");
+    let redacted = redact_form(&[("redirect_uri".to_owned(), url)]);
+    assert!(!redacted.contains(&code));
+    assert!(redacted.contains("code=[REDACTED]"));
+    assert!(redacted.contains("client_id=test"));
+    assert!(redacted.contains("state=xyz"));
+}
+
+#[test]
+fn redact_json_scrubs_secret_query_params_in_values() {
+    let code = runtime_secret("json-code");
+    let payload = format!(
+        r#"{{"access_token": "{code}", "url": "https://example.com/cb?code={code}&state=xyz"}}"#
+    );
+    let redacted = redact_json(&payload);
+    assert!(!redacted.contains(&code));
+    assert!(redacted.contains("code=[REDACTED]"));
+    assert!(redacted.contains("state=xyz"));
+}
+
+#[test]
+fn scrub_query_secrets_leaves_plain_values_untouched() {
+    assert_eq!(scrub_query_secrets("https://gmail.googleapis.com/gmail/v1/users/me"), "https://gmail.googleapis.com/gmail/v1/users/me");
+    assert_eq!(scrub_query_secrets("grant_type=refresh_token"), "grant_type=refresh_token");
+    assert_eq!(scrub_query_secrets("no equals here"), "no equals here");
+}
+
+#[test]
+fn subscriber_scrubs_query_params_from_url_field() {
+    let code = runtime_secret("event-code");
+    let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz");
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    tracing::info!(url = %url, "authorize redirect");
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(!output.contains(&code));
+    assert!(output.contains("code=[REDACTED]"));
+    assert!(output.contains("client_id=test"));
+    assert!(output.contains("state=xyz"));
+}
+
+#[test]
+fn subscriber_scrubs_query_params_from_json_body_field() {
+    let code = runtime_secret("body-code");
+    let payload = format!(r#"{{"url": "https://example.com/cb?code={code}&state=xyz"}}"#);
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    tracing::info!(body = %redact_json(&payload), "callback received");
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(!output.contains(&code));
+    assert!(output.contains("code=[REDACTED]"));
+    assert!(output.contains("state=xyz"));
+}
+
+#[tokio::test]
+async fn malformed_token_response_error_does_not_embed_response_data() {
+    let fragment = runtime_secret("frag-material");
+    let body = format!(r#"{{"access_token": "unused", "expires_in": "{fragment}"}}"#);
+    let server = common::StubTokenServer::start(vec![(200, body)]).await;
+    let vault = common::MemoryVault::default();
+    let (buffer, _captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    let mut store = TokenStore::new("alice@example.com", "test-client-id", vault)
+        .with_token_endpoint(server.endpoint());
+    let error = store
+        .exchange_code(AUTH_CODE, CODE_VERIFIER, "http://127.0.0.1:1234/callback")
+        .await
+        .expect_err("malformed token response is rejected");
+    let message = format!("{error:?}");
+    assert!(!message.contains(&fragment));
+    assert!(message.contains("malformed token response"));
 }
 
 #[test]
