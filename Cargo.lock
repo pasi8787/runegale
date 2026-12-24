@@ -2972,6 +2972,19 @@ dependencies = [
 [[package]]
 name = "runegale-sync"
 version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "runegale-domain",
+ "runegale-gmail",
+ "runegale-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "rusqlite"
