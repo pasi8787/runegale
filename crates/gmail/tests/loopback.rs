@@ -15,8 +15,24 @@ async fn send_callback(port: u16, target: &str) {
         )
         .await
         .expect("callback request must be writable");
-    let mut response = [0u8; 128];
-    let _ = stream.read(&mut response).await;
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+}
+
+async fn send_callback_response(port: u16, target: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("loopback listener must accept connection");
+    stream
+        .write_all(
+            format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("callback request must be writable");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("response must be readable");
+    String::from_utf8(response).expect("response must be valid UTF-8")
 }
 
 #[tokio::test]
@@ -87,6 +103,53 @@ async fn listener_surfaces_other_provider_errors() {
         outcome,
         Err(LoopbackError::ProviderError(ref code)) if code == "invalid_scope"
     ));
+}
+
+#[tokio::test]
+async fn callback_response_is_200_html_page_for_success() {
+    let receiver = Arc::new(
+        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
+    );
+    let port = receiver.port();
+
+    let waiter = Arc::clone(&receiver);
+    let handle = tokio::spawn(async move { waiter.wait("expected-state").await });
+
+    let response = send_callback_response(
+        port,
+        "/?code=auth-code-42&state=expected-state",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.contains("Content-Type: text/html"));
+    assert!(response.contains("Signed in to Runegale. You can close this tab."));
+
+    handle
+        .await
+        .expect("waiter task must finish")
+        .expect("valid callback must yield a code");
+}
+
+#[tokio::test]
+async fn callback_response_is_200_html_page_for_failure() {
+    let receiver = Arc::new(
+        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
+    );
+    let port = receiver.port();
+
+    let waiter = Arc::clone(&receiver);
+    let handle = tokio::spawn(async move { waiter.wait("expected-state").await });
+
+    let response = send_callback_response(port, "/?state=wrong-state").await;
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.contains("Content-Type: text/html"));
+    assert!(response.contains("Sign-in failed"));
+    assert!(!response.contains("wrong-state"));
+
+    handle
+        .await
+        .expect("waiter task must finish")
+        .expect_err("mismatched state must fail");
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use runegale_store::{AccountRepo, StoreError};
 use crate::api::{GmailApi, TokenProvider, token_provider};
 use crate::loopback::{CallbackReceiver, LoopbackError};
 use crate::oauth;
+use crate::redact;
 use crate::tokens::{Clock, TokenError, TokenStore};
 use crate::vault::{TokenVault, VaultError};
 
@@ -168,13 +169,39 @@ impl<G: GmailApi> ConnectFlow<G> {
             }
         });
         let api = (self.api_factory)(provider);
-        tokens
+        let exchange = tokens
             .lock()
             .await
             .exchange_code(authorization.code(), pkce.verifier(), &redirect_uri)
-            .await
-            .map_err(FlowError::Token)?;
-        let profile = api.profile().await.map_err(FlowError::Profile)?;
+            .await;
+        match exchange {
+            Ok(_) => {}
+            Err(error) => {
+                let mode = if existing.is_some() { "reconnect" } else { "connect" };
+                tracing::error!(
+                    mode,
+                    error = ?error,
+                    "token exchange failed during gmail flow"
+                );
+                return Err(FlowError::Token(error));
+            }
+        };
+        let profile = match api.profile().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                let params = error
+                    .params()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), redact::redact_header(key, value)))
+                    .collect::<BTreeMap<_, _>>();
+                tracing::warn!(
+                    code = %error.code().as_str(),
+                    params = ?params,
+                    "gmail profile call failed after successful token exchange"
+                );
+                return Err(FlowError::Profile(error));
+            }
+        };
 
         let account = Account {
             id: existing.map_or_else(new_account_id, |account| account.id.clone()),

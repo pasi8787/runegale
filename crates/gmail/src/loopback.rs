@@ -95,8 +95,7 @@ impl CallbackReceiver {
             _ = &mut deadline => return Err(LoopbackError::TimedOut),
             _ = wait_for_cancel(&mut cancel_rx) => return Err(LoopbackError::Cancelled),
         };
-        let success = result.is_ok();
-        respond(&mut stream, success).await;
+        respond(&mut stream, result.as_ref().err()).await;
         result
     }
 }
@@ -217,15 +216,58 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-async fn respond(stream: &mut tokio::net::TcpStream, success: bool) {
-    let status = if success {
-        "HTTP/1.1 200 OK"
-    } else {
-        "HTTP/1.1 400 Bad Request"
+const SUCCESS_PAGE: &str = "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Runegale</title></head>\n<body><p>Signed in to Runegale. You can close this tab.</p></body>\n</html>\n";
+
+fn failure_page(reason: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Runegale</title></head>\n<body><p>{reason}</p></body>\n</html>\n",
+        reason = html_escape(reason)
+    )
+}
+
+fn failure_reason(error: &LoopbackError) -> String {
+    match error {
+        LoopbackError::StateMismatch => "Sign-in failed: unexpected request. Please try again.".to_owned(),
+        LoopbackError::AccessDenied => "Sign-in was cancelled. Please try again.".to_owned(),
+        LoopbackError::ProviderError(code) => {
+            format!("The provider reported an error ({code}). Please try again.")
+        }
+        LoopbackError::MalformedRequest => "Sign-in failed: malformed request. Please try again.".to_owned(),
+        LoopbackError::TimedOut => "Sign-in timed out. Please try again.".to_owned(),
+        LoopbackError::Cancelled => "Sign-in was cancelled.".to_owned(),
+        LoopbackError::Io(_) => "Sign-in failed: network error. Please try again.".to_owned(),
+    }
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Always answers with HTTP 200 and a small self-contained HTML page: browsers
+/// must never render their own error page (or a white screen) for a failed
+/// OAuth callback, and the failure page never echoes provider-supplied text.
+async fn respond(stream: &mut tokio::net::TcpStream, failure: Option<&LoopbackError>) {
+    let body = match failure {
+        None => SUCCESS_PAGE.to_owned(),
+        Some(error) => failure_page(&failure_reason(error)),
     };
     let _ = stream
         .write_all(
-            format!("{status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
         )
         .await;
     let _ = stream.shutdown().await;
