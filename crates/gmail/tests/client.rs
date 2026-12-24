@@ -1,7 +1,5 @@
 mod common;
 
-use std::io;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::StubTokenServer;
@@ -9,30 +7,6 @@ use runegale_domain::ApiErrorCode;
 use runegale_gmail::api::{token_provider, GmailApi, MessageFormat, DEFAULT_PAGE_SIZE};
 use runegale_gmail::backoff::{next_delay_with, Rng};
 use runegale_gmail::client::GmailClient;
-use tracing_subscriber::fmt::MakeWriter;
-
-struct VecWriter(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for VecWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl<'a> MakeWriter<'a> for LogBuffer {
-    type Writer = VecWriter;
-
-    fn make_writer(&'a self) -> VecWriter {
-        VecWriter(self.0.clone())
-    }
-}
 
 fn profile_json(email: &str, history_id: &str) -> String {
     serde_json::json!({
@@ -60,14 +34,8 @@ async fn client_sends_bearer_token_without_logging_it() {
     let server = StubTokenServer::start(vec![(200, profile_json("me@example.com", "42"))]).await;
     let client = client_for(&server, "secret-access-token");
 
-    let logs = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(LogBuffer(logs.clone()))
-        .with_max_level(tracing::Level::DEBUG)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let logs = common::log_capture_buffer();
     let profile = client.profile().await.expect("profile fetch");
-    drop(_guard);
     assert_eq!(profile.email_address, "me@example.com");
     assert_eq!(profile.history_id, "42");
 

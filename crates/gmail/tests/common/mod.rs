@@ -1,11 +1,59 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use runegale_gmail::vault::{StoredToken, TokenVault, VaultError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tracing_subscriber::fmt::MakeWriter;
+
+static LOG_CAPTURE: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+
+fn install_global_log_capture() {
+    let _ = LOG_CAPTURE.get_or_init(|| {
+        // tracing caches each callsite's interest once per process; a callsite
+        // first touched by a thread without a subscriber stays disabled for
+        // the whole binary, so the capture must be the global default before
+        // any test drives the client.
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogBuffer(buffer.clone()))
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("log capture installs exactly once per test binary");
+        buffer
+    });
+}
+
+pub fn log_capture_buffer() -> Arc<Mutex<Vec<u8>>> {
+    install_global_log_capture();
+    LOG_CAPTURE.get().expect("log capture installed").clone()
+}
+
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl<'a> MakeWriter<'a> for LogBuffer {
+    type Writer = VecWriter;
+
+    fn make_writer(&'a self) -> VecWriter {
+        VecWriter(self.0.clone())
+    }
+}
+
+struct VecWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for VecWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct MemoryVault {
@@ -77,6 +125,7 @@ pub struct StubTokenServer {
 
 impl StubTokenServer {
     pub async fn start(responses: Vec<(u16, String)>) -> Self {
+        install_global_log_capture();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stub token server");
