@@ -41,7 +41,8 @@ pub fn redact_header(name: &str, value: &str) -> String {
 /// field names (e.g. `url="https://…/callback?code=…"`) do not reach logs.
 ///
 /// Handles both `…?query` URLs and bare query strings (no `?`, no
-/// whitespace). Fragment text is preserved.
+/// whitespace). Fragment text is scrubbed like the query, so
+/// `…?state=x#access_token=SECRET` does not leak either.
 pub fn scrub_query_secrets(value: &str) -> String {
     if !value.contains('=') {
         return value.to_owned();
@@ -61,18 +62,26 @@ fn scrub_query_string(query: &str) -> String {
         Some((query, fragment)) => (query, Some(fragment)),
         None => (query, None),
     };
-    let scrubbed = query
+    let scrubbed = scrub_params(query);
+    match fragment {
+        Some(fragment) => format!("{scrubbed}#{}", scrub_params(fragment)),
+        None => scrubbed,
+    }
+}
+
+fn scrub_params(params: &str) -> String {
+    params
         .split('&')
         .map(|param| match param.split_once('=') {
             Some((key, _)) if is_sensitive_key(key) => format!("{key}={REDACTED}"),
             _ => param.to_owned(),
         })
         .collect::<Vec<_>>()
-        .join("&");
-    match fragment {
-        Some(fragment) => format!("{scrubbed}#{fragment}"),
-        None => scrubbed,
-    }
+        .join("&")
+}
+
+fn needs_scrubbing(value: &str) -> bool {
+    scrub_query_secrets(value) != value
 }
 
 pub fn headers_for_log(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
@@ -141,10 +150,12 @@ fn redact_json_value(value: &mut serde_json::Value) {
 /// embedded in non-sensitive string values (e.g. `url="…?code=…"`) are
 /// scrubbed by [`scrub_query_secrets`].
 ///
-/// Span field updates are filtered by field name: an update carrying a
-/// sensitive field is dropped entirely, because a `Record` can only be
-/// rebuilt against a `'static` field set, which tracing-core does not expose
-/// for existing spans. `record_follows_from` carries no values, so it passes
+/// Span field values are scrubbed when the span is rebuilt, and span field
+/// updates are dropped when they carry a sensitive field *or* a value whose
+/// text needs scrubbing: a `Record` can only be rebuilt against a `'static`
+/// field set, which tracing-core does not expose for existing spans. Drops
+/// discard the whole update, so a single sensitive field loses sibling
+/// fields too. `record_follows_from` carries no values, so it passes
 /// through. Values nested inside non-sensitive structured fields (e.g. a JSON
 /// body logged under `body`) are not visible to the filter; redact those at
 /// the emission site with [`redact_json`] / [`redact_form`].
@@ -164,15 +175,29 @@ impl<S: Subscriber> Subscriber for RedactingSubscriber<S> {
     }
 
     fn new_span(&self, span: &Attributes<'_>) -> Id {
-        if !span
-            .fields()
-            .iter()
-            .any(|candidate| is_sensitive_key(candidate.name()))
-        {
-            return self.inner.new_span(span);
-        }
         let mut collector = FieldCollector::default();
         span.record(&mut collector);
+        let redacts = collector
+            .fields
+            .iter()
+            .any(|(_, name, _)| is_sensitive_key(name));
+        let scrubs = collector.fields.iter().any(|(_, _, value)| {
+            match value {
+                Collected::Str(value) | Collected::Debug(value) => needs_scrubbing(value),
+                _ => false,
+            }
+        });
+        if !redacts && !scrubs {
+            return self.inner.new_span(span);
+        }
+        for (_, _, value) in &mut collector.fields {
+            match value {
+                Collected::Str(value) | Collected::Debug(value) => {
+                    *value = scrub_query_secrets(value)
+                }
+                _ => {}
+            }
+        }
         let redacted = field::display(REDACTED);
         let emitted: Vec<DisplayValue<&Collected>> = collector
             .fields
@@ -202,11 +227,14 @@ impl<S: Subscriber> Subscriber for RedactingSubscriber<S> {
     fn record(&self, span: &Id, values: &Record<'_>) {
         let mut collector = FieldCollector::default();
         values.record(&mut collector);
-        if collector
-            .fields
-            .iter()
-            .any(|(_, name, _)| is_sensitive_key(name))
-        {
+        let leaks = collector.fields.iter().any(|(_, name, value)| {
+            is_sensitive_key(name)
+                || match value {
+                    Collected::Str(value) | Collected::Debug(value) => needs_scrubbing(value),
+                    _ => false,
+                }
+        });
+        if leaks {
             return;
         }
         self.inner.record(span, values)

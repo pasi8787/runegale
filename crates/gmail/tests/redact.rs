@@ -179,6 +179,30 @@ fn scrub_query_secrets_leaves_plain_values_untouched() {
 }
 
 #[test]
+fn scrub_query_secrets_scrubs_bare_query_string() {
+    let code = runtime_secret("bare-code");
+    let scrubbed = scrub_query_secrets(&format!("code={code}&state=xyz"));
+    assert!(!scrubbed.contains(&code));
+    assert!(scrubbed.contains("code=[REDACTED]"));
+    assert!(scrubbed.contains("state=xyz"));
+}
+
+#[test]
+fn scrub_query_secrets_scrubs_fragment_params() {
+    let token = runtime_secret("fragment-token");
+    let url = format!("https://example.com/cb?state=x#access_token={token}");
+    let scrubbed = scrub_query_secrets(&url);
+    assert!(!scrubbed.contains(&token));
+    assert!(scrubbed.contains("access_token=[REDACTED]"));
+    assert!(scrubbed.contains("state=x"));
+
+    let bare = format!("state=x#access_token={token}");
+    let scrubbed = scrub_query_secrets(&bare);
+    assert!(!scrubbed.contains(&token));
+    assert!(scrubbed.contains("access_token=[REDACTED]"));
+}
+
+#[test]
 fn subscriber_scrubs_query_params_from_url_field() {
     let code = runtime_secret("event-code");
     let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz");
@@ -208,11 +232,104 @@ fn subscriber_scrubs_query_params_from_json_body_field() {
         .with_writer(move || buffer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
-    tracing::info!(body = %redact_json(&payload), "callback received");
+    tracing::info!(body = %payload, "callback received");
     let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
     assert!(!output.contains(&code));
     assert!(output.contains("code=[REDACTED]"));
     assert!(output.contains("state=xyz"));
+}
+
+#[test]
+fn subscriber_scrubs_query_params_in_span_fields() {
+    let code = runtime_secret("span-url-code");
+    let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz");
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    let span = tracing::info_span!(
+        "authorize",
+        url = %url,
+        email = "alice@example.com"
+    );
+    let entered = span.enter();
+    drop(entered);
+    drop(span);
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(!output.contains(&code), "output: {output}");
+    assert!(output.contains("code=[REDACTED]"), "output: {output}");
+    assert!(output.contains("client_id=test"), "output: {output}");
+    assert!(output.contains("state=xyz"), "output: {output}");
+    assert!(output.contains("email=alice@example.com"), "output: {output}");
+}
+
+#[test]
+fn nested_span_with_sensitive_field_is_redacted() {
+    let token = runtime_secret("nested-token");
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    let parent = tracing::info_span!("session", email = "alice@example.com");
+    let entered_parent = parent.enter();
+    let child = tracing::info_span!(parent: &parent, "token_exchange", token = %token);
+    let entered_child = child.enter();
+    drop(entered_child);
+    drop(child);
+    drop(entered_parent);
+    drop(parent);
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(!output.contains(&token), "output: {output}");
+    assert!(output.contains("token=[REDACTED]"), "output: {output}");
+    assert!(output.contains("session"), "output: {output}");
+    assert!(output.contains("token_exchange"), "output: {output}");
+}
+
+#[test]
+fn span_record_with_query_secret_is_dropped() {
+    let code = runtime_secret("record-url-code");
+    let url = format!("https://example.com/cb?code={code}&state=xyz");
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    let span = tracing::info_span!("callback", url = tracing::field::Empty);
+    let entered = span.enter();
+    span.record("url", tracing::field::display(url.as_str()));
+    drop(entered);
+    drop(span);
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(!output.contains(&code), "output: {output}");
+}
+
+#[test]
+fn event_scrubs_debug_field_query_params() {
+    let code = runtime_secret("debug-code");
+    let url = format!("https://example.com/cb?code={code}&state=xyz");
+    let (buffer, captured) = capture_buffer();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || buffer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(RedactingSubscriber::new(subscriber));
+    tracing::info!(?url, "callback debug");
+    let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
+    assert!(!output.contains(&code), "output: {output}");
+    assert!(output.contains("code=[REDACTED]"), "output: {output}");
+    assert!(output.contains("state=xyz"), "output: {output}");
 }
 
 #[tokio::test]
