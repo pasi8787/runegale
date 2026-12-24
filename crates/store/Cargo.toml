@@ -2,3 +2,11 @@
 name = "runegale-store"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1"
+runegale-domain = { path = "../domain" }
+
+[dev-dependencies]
+tempfile = "3"
