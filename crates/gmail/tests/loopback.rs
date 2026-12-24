@@ -153,6 +153,32 @@ async fn callback_response_is_200_html_page_for_failure() {
 }
 
 #[tokio::test]
+async fn callback_response_escapes_provider_error_text() {
+    let receiver = Arc::new(
+        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
+    );
+    let port = receiver.port();
+
+    let waiter = Arc::clone(&receiver);
+    let handle = tokio::spawn(async move { waiter.wait("expected-state").await });
+
+    let response = send_callback_response(
+        port,
+        "/?error=%3Cscript%3Ealert(1)%3C%2Fscript%3E&state=expected-state",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.contains("&lt;script&gt;"));
+    assert!(!response.contains("<script"));
+
+    let outcome = handle.await.expect("waiter task must finish");
+    assert!(matches!(
+        outcome,
+        Err(LoopbackError::ProviderError(ref code)) if code == "<script>alert(1)</script>"
+    ));
+}
+
+#[tokio::test]
 async fn listener_times_out_when_no_callback_arrives() {
     let receiver =
         CallbackReceiver::bind(None, Duration::from_millis(50)).expect("bind on 127.0.0.1");

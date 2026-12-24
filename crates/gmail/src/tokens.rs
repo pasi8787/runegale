@@ -42,6 +42,16 @@ impl TokenError {
             _ => None,
         }
     }
+
+    /// Machine-readable variant discriminator for log diagnostics; never user-facing text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Vault(_) => "vault",
+            Self::Transport(_) => "transport",
+            Self::Rejected(_) => "rejected",
+            Self::InvalidGrant(_) => "invalid_grant",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

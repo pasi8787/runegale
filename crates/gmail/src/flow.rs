@@ -10,7 +10,6 @@ use runegale_store::{AccountRepo, StoreError};
 use crate::api::{GmailApi, TokenProvider, token_provider};
 use crate::loopback::{CallbackReceiver, LoopbackError};
 use crate::oauth;
-use crate::redact;
 use crate::tokens::{Clock, TokenError, TokenStore};
 use crate::vault::{TokenVault, VaultError};
 
@@ -44,6 +43,9 @@ impl std::error::Error for OpenUrlError {}
 pub type ApiFactory<G> = Arc<dyn Fn(Arc<dyn TokenProvider>) -> G + Send + Sync>;
 
 const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+// Only these ApiError params are safe to log; the rest (reason/detail/...) carry provider free text.
+const LOG_SAFE_PARAM_KEYS: [&str; 2] = ["code", "status"];
 
 /// Orchestrates the Gmail connect/reconnect OAuth flow end to end: loopback
 /// listener, state/PKCE, code exchange, vault persistence, and the account
@@ -180,7 +182,7 @@ impl<G: GmailApi> ConnectFlow<G> {
                 let mode = if existing.is_some() { "reconnect" } else { "connect" };
                 tracing::error!(
                     mode,
-                    error = ?error,
+                    error_kind = error.kind(),
                     "token exchange failed during gmail flow"
                 );
                 return Err(FlowError::Token(error));
@@ -189,11 +191,15 @@ impl<G: GmailApi> ConnectFlow<G> {
         let profile = match api.profile().await {
             Ok(profile) => profile,
             Err(error) => {
-                let params = error
-                    .params()
+                let params: BTreeMap<&str, &str> = LOG_SAFE_PARAM_KEYS
                     .iter()
-                    .map(|(key, value)| (key.clone(), redact::redact_header(key, value)))
-                    .collect::<BTreeMap<_, _>>();
+                    .filter_map(|key| {
+                        error
+                            .params()
+                            .get_key_value(*key)
+                            .map(|(name, value)| (name.as_str(), value.as_str()))
+                    })
+                    .collect();
                 tracing::warn!(
                     code = %error.code().as_str(),
                     params = ?params,

@@ -255,7 +255,8 @@ fn html_escape(input: &str) -> String {
 
 /// Always answers with HTTP 200 and a small self-contained HTML page: browsers
 /// must never render their own error page (or a white screen) for a failed
-/// OAuth callback, and the failure page never echoes provider-supplied text.
+/// OAuth callback. The only provider-supplied text (the OAuth error code) is
+/// echoed HTML-escaped, never raw.
 async fn respond(stream: &mut tokio::net::TcpStream, failure: Option<&LoopbackError>) {
     let body = match failure {
         None => SUCCESS_PAGE.to_owned(),
