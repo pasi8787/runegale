@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 pub const VAULT_SERVICE: &str = "runegale";
@@ -31,6 +33,20 @@ pub trait TokenVault: Send + Sync {
     fn store(&self, email: &str, token: &StoredToken) -> Result<(), VaultError>;
     fn load(&self, email: &str) -> Result<Option<StoredToken>, VaultError>;
     fn delete(&self, email: &str) -> Result<(), VaultError>;
+}
+
+impl<V: TokenVault + ?Sized> TokenVault for Arc<V> {
+    fn store(&self, email: &str, token: &StoredToken) -> Result<(), VaultError> {
+        (**self).store(email, token)
+    }
+
+    fn load(&self, email: &str) -> Result<Option<StoredToken>, VaultError> {
+        (**self).load(email)
+    }
+
+    fn delete(&self, email: &str) -> Result<(), VaultError> {
+        (**self).delete(email)
+    }
 }
 
 /// Stores one entry per account in the platform credential store:

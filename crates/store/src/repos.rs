@@ -43,6 +43,41 @@ impl AccountRepo {
         Ok(())
     }
 
+    pub fn list(conn: &Connection) -> Result<Vec<Account>, StoreError> {
+        let mut statement = conn.prepare(
+            "SELECT id, provider, email, display_name, status FROM accounts ORDER BY email ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let provider_raw: String = row.get(1)?;
+            let status_raw: String = row.get(4)?;
+            Ok((
+                row.get(0)?,
+                provider_raw,
+                row.get(2)?,
+                row.get(3)?,
+                status_raw,
+            ))
+        })?;
+        let mut accounts = Vec::new();
+        for row in rows {
+            let (id, provider_raw, email, display_name, status_raw) = row?;
+            let provider: Provider = provider_raw.parse().map_err(|_| {
+                StoreError::InvalidValue(format!("invalid provider {provider_raw:?}"))
+            })?;
+            let status: AccountStatus = status_raw.parse().map_err(|_| {
+                StoreError::InvalidValue(format!("invalid account status {status_raw:?}"))
+            })?;
+            accounts.push(Account {
+                id,
+                provider,
+                email,
+                display_name,
+                status,
+            });
+        }
+        Ok(accounts)
+    }
+
     pub fn get(conn: &Connection, account_id: &str) -> Result<Option<Account>, StoreError> {
         let row = conn
             .query_row(

@@ -275,3 +275,17 @@ fn part_and_label_repos_round_trip() {
     assert!(state.history_id.is_none());
     assert_eq!(state.progress_json, "{}");
 }
+#[test]
+fn account_list_returns_all_accounts_ordered_by_email() {
+    let (_db, conn) = setup();
+    assert!(AccountRepo::list(&conn).expect("list accounts").is_empty());
+
+    seed_account(&conn, "acc-b");
+    seed_account(&conn, "acc-a");
+
+    let accounts = AccountRepo::list(&conn).expect("list accounts");
+    let emails: Vec<&str> = accounts.iter().map(|a| a.email.as_str()).collect();
+    assert_eq!(emails, vec!["acc-a@example.com", "acc-b@example.com"]);
+    assert_eq!(accounts[0].id, "acc-a");
+    assert_eq!(accounts[0].status, AccountStatus::UpToDate);
+}

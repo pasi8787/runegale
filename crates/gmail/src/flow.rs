@@ -1,0 +1,234 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rand::RngCore;
+use rusqlite::Connection;
+use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode, Provider};
+use runegale_store::{AccountRepo, StoreError};
+
+use crate::api::{GmailApi, TokenProvider, token_provider};
+use crate::loopback::{CallbackReceiver, LoopbackError};
+use crate::oauth;
+use crate::tokens::{Clock, TokenError, TokenStore};
+use crate::vault::{TokenVault, VaultError};
+
+/// Opens the consent URL in the system browser; injected so tests can capture
+/// the URL instead of leaving a browser behind.
+pub type OpenUrl = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Builds the API client for a freshly exchanged token store; production
+/// passes a `GmailClient` factory, flow tests pass a fake.
+pub type ApiFactory<G> = Arc<dyn Fn(Arc<dyn TokenProvider>) -> G + Send + Sync>;
+
+const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Orchestrates the Gmail connect/reconnect OAuth flow end to end: loopback
+/// listener, state/PKCE, code exchange, vault persistence, and the account
+/// row. Never returns token material to callers.
+pub struct ConnectFlow<G: GmailApi> {
+    client_id: String,
+    vault: Arc<dyn TokenVault>,
+    api_factory: ApiFactory<G>,
+    db: Arc<Mutex<Connection>>,
+    open_url: OpenUrl,
+    now: Clock,
+    token_endpoint: Option<String>,
+    callback_timeout: Duration,
+    callback_port: Option<u16>,
+}
+
+impl<G: GmailApi> ConnectFlow<G> {
+    pub fn new(
+        client_id: impl Into<String>,
+        vault: Arc<dyn TokenVault>,
+        api_factory: ApiFactory<G>,
+        db: Arc<Mutex<Connection>>,
+        open_url: OpenUrl,
+        now: Clock,
+    ) -> Self {
+        Self {
+            client_id: client_id.into(),
+            vault,
+            api_factory,
+            db,
+            open_url,
+            now,
+            token_endpoint: None,
+            callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+            callback_port: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_token_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.token_endpoint = Some(endpoint.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_callback_timeout(mut self, timeout: Duration) -> Self {
+        self.callback_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_callback_port(mut self, port: Option<u16>) -> Self {
+        self.callback_port = port;
+        self
+    }
+
+    /// Runs the full connect flow for a new account and persists it.
+    pub async fn connect(&self) -> Result<Account, FlowError> {
+        self.run(None).await
+    }
+
+    /// Re-runs the consent flow for an existing account (reauth after a
+    /// revoked grant), replacing its stored refresh token.
+    pub async fn reconnect(&self, account_id: &str) -> Result<Account, FlowError> {
+        let account = self.get_account(account_id)?;
+        self.run(Some(&account)).await
+    }
+
+    /// Proactive refresh for one account. An `invalid_grant` response flips
+    /// only that account to `reauth_required` and returns it as a success;
+    /// every other failure surfaces as an error so the app keeps running.
+    pub async fn refresh(&self, account_id: &str) -> Result<Account, FlowError> {
+        let account = self.get_account(account_id)?;
+        let mut tokens = self.new_store(&account.email);
+        match tokens.refresh().await {
+            Ok(_) => Ok(account),
+            Err(TokenError::InvalidGrant(_)) => {
+                self.set_status(account_id, AccountStatus::ReauthRequired)?;
+                Ok(Account {
+                    status: AccountStatus::ReauthRequired,
+                    ..account
+                })
+            }
+            Err(error) => Err(FlowError::Token(error)),
+        }
+    }
+
+    async fn run(&self, existing: Option<&Account>) -> Result<Account, FlowError> {
+        if self.client_id.is_empty() {
+            return Err(FlowError::MissingClientId);
+        }
+        let state = oauth::generate_state();
+        let pkce = oauth::PkcePair::generate();
+        let receiver = CallbackReceiver::bind(self.callback_port, self.callback_timeout)
+            .map_err(|error| FlowError::Loopback(LoopbackError::Io(error)))?;
+        let redirect_uri = receiver.redirect_uri();
+        let auth_url =
+            oauth::build_auth_url(&self.client_id, &redirect_uri, &state, pkce.challenge());
+        (self.open_url)(&auth_url);
+        let authorization = receiver.wait(&state).await.map_err(FlowError::Loopback)?;
+
+        let email = existing.map(|account| account.email.clone()).unwrap_or_default();
+        let tokens = Arc::new(tokio::sync::Mutex::new(self.new_store(&email)));
+        let provider = token_provider({
+            let tokens = tokens.clone();
+            move || {
+                let tokens = tokens.clone();
+                async move {
+                    tokens
+                        .lock()
+                        .await
+                        .access_token()
+                        .await
+                        .map_err(token_error_to_api_error)
+                }
+            }
+        });
+        let api = (self.api_factory)(provider);
+        tokens
+            .lock()
+            .await
+            .exchange_code(authorization.code(), pkce.verifier(), &redirect_uri)
+            .await
+            .map_err(FlowError::Token)?;
+        let profile = api.profile().await.map_err(FlowError::Profile)?;
+
+        let account = Account {
+            id: existing.map_or_else(new_account_id, |account| account.id.clone()),
+            provider: Provider::Gmail,
+            // The profile endpoint exposes no display name; fall back to the address.
+            display_name: profile.email_address.clone(),
+            email: profile.email_address,
+            status: AccountStatus::Connected,
+        };
+        tokens
+            .lock()
+            .await
+            .set_email(&account.email)
+            .map_err(FlowError::Vault)?;
+        AccountRepo::upsert(&self.db.lock().expect("db lock"), &account)
+            .map_err(FlowError::Store)?;
+        Ok(account)
+    }
+
+    fn new_store(&self, email: &str) -> TokenStore<Arc<dyn TokenVault>> {
+        let mut store = TokenStore::new(email, &self.client_id, self.vault.clone());
+        if let Some(endpoint) = &self.token_endpoint {
+            store = store.with_token_endpoint(endpoint.clone());
+        }
+        store.set_clock(self.now.clone());
+        store
+    }
+
+    fn get_account(&self, account_id: &str) -> Result<Account, FlowError> {
+        AccountRepo::get(&self.db.lock().expect("db lock"), account_id)
+            .map_err(FlowError::Store)?
+            .ok_or(FlowError::AccountNotFound)
+    }
+
+    fn set_status(&self, account_id: &str, status: AccountStatus) -> Result<(), FlowError> {
+        AccountRepo::set_status(&self.db.lock().expect("db lock"), account_id, status)
+            .map_err(FlowError::Store)
+    }
+}
+
+fn token_error_to_api_error(error: TokenError) -> ApiError {
+    match error {
+        TokenError::InvalidGrant(error) => error,
+        TokenError::Transport(_) | TokenError::Vault(_) | TokenError::Rejected(_) => {
+            ApiError::new(ApiErrorCode::Network, BTreeMap::new())
+        }
+    }
+}
+
+fn new_account_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[derive(Debug)]
+pub enum FlowError {
+    MissingClientId,
+    Loopback(LoopbackError),
+    Token(TokenError),
+    Profile(ApiError),
+    Store(StoreError),
+    Vault(VaultError),
+    AccountNotFound,
+}
+
+impl FlowError {
+    /// Machine-readable code for IPC error payloads; never user-facing text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MissingClientId => "missing_client_id",
+            Self::Loopback(
+                LoopbackError::Cancelled | LoopbackError::AccessDenied | LoopbackError::StateMismatch,
+            ) => "cancelled",
+            Self::Loopback(LoopbackError::TimedOut) => "timeout",
+            Self::Loopback(_) => "loopback",
+            Self::Token(TokenError::InvalidGrant(_)) => "invalid_grant",
+            Self::Token(_) => "token",
+            Self::Profile(error) => error.code().as_str(),
+            Self::Store(_) => "store",
+            Self::Vault(_) => "vault",
+            Self::AccountNotFound => "account_not_found",
+        }
+    }
+}

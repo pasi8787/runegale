@@ -76,6 +76,15 @@ pub struct TokenStore<V> {
     clock: Clock,
     access_token: Option<String>,
     expires_at: Option<u64>,
+    // Connect flow exchanges the code before the account email is known; the
+    // refresh token waits here until set_email names its vault key.
+    pending_refresh: Option<PendingRefresh>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRefresh {
+    refresh_token: String,
+    scope: Option<String>,
 }
 
 impl<V: TokenVault> TokenStore<V> {
@@ -100,7 +109,15 @@ impl<V: TokenVault> TokenStore<V> {
             clock: Arc::new(system_time_ms),
             access_token: None,
             expires_at: None,
+            pending_refresh: None,
         }
+    }
+
+    /// Store for the connect flow, where the account email is unknown until
+    /// after [`Self::exchange_code`]; [`Self::set_email`] finalizes the vault
+    /// entry once the profile call reveals it.
+    pub fn unkeyed(client_id: impl Into<String>, vault: V) -> Self {
+        Self::new(String::new(), client_id, vault)
     }
 
     pub fn with_token_endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -110,6 +127,21 @@ impl<V: TokenVault> TokenStore<V> {
 
     pub fn set_clock(&mut self, clock: Clock) {
         self.clock = clock;
+    }
+
+    /// Names the account this store manages and commits any refresh token
+    /// deferred by an unkeyed exchange.
+    pub fn set_email(&mut self, email: impl Into<String>) -> Result<(), VaultError> {
+        self.email = email.into();
+        if let Some(pending) = self.pending_refresh.take() {
+            let stored = StoredToken {
+                refresh_token: pending.refresh_token,
+                scope: pending.scope,
+                obtained_at: self.now(),
+            };
+            self.vault.store(&self.email, &stored)?;
+        }
+        Ok(())
     }
 
     pub async fn exchange_code(
@@ -196,12 +228,17 @@ impl<V: TokenVault> TokenStore<V> {
             .map(|seconds| self.now().saturating_add(seconds.saturating_mul(1_000)));
         self.access_token = Some(access_token.clone());
         if let Some(refresh_token) = response.refresh_token {
-            let stored = StoredToken {
-                refresh_token,
-                scope: response.scope.or(current_scope),
-                obtained_at: self.now(),
-            };
-            self.vault.store(&self.email, &stored)?;
+            let scope = response.scope.or(current_scope);
+            if self.email.is_empty() {
+                self.pending_refresh = Some(PendingRefresh { refresh_token, scope });
+            } else {
+                let stored = StoredToken {
+                    refresh_token,
+                    scope,
+                    obtained_at: self.now(),
+                };
+                self.vault.store(&self.email, &stored)?;
+            }
         }
         Ok(access_token)
     }

@@ -1,4 +1,7 @@
+import { useCallback, useEffect, useState } from "react";
 import type { CSSProperties } from "react";
+import type { AccountDto, AccountError } from "./ipc/client";
+import { addGmailAccount, asAccountError, listAccounts } from "./ipc/client";
 
 const gridStyle: CSSProperties = {
   display: "grid",
@@ -12,9 +15,76 @@ const paneStyle: CSSProperties = {
 };
 
 export function App() {
+  const [accounts, setAccounts] = useState<AccountDto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState<AccountError | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    listAccounts()
+      .then((list) => {
+        if (!cancelled) setAccounts(list);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(asAccountError(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleConnect = useCallback(() => {
+    setConnecting(true);
+    setError(null);
+    addGmailAccount()
+      .then((account) => {
+        setAccounts((prev) =>
+          prev.some((existing) => existing.id === account.id)
+            ? prev
+            : [...prev, account],
+        );
+      })
+      .catch((err: unknown) => {
+        setError(asAccountError(err));
+      })
+      .finally(() => {
+        setConnecting(false);
+      });
+  }, []);
+
+  const showConnectButton = !loading && accounts.length === 0;
+
   return (
     <div style={gridStyle}>
-      <aside data-testid="sidebar" style={paneStyle} />
+      <aside data-testid="sidebar" style={paneStyle}>
+        {showConnectButton && (
+          <button
+            type="button"
+            data-testid="add-gmail-account"
+            disabled={connecting}
+            onClick={handleConnect}
+          >
+            {connecting ? "Connecting…" : "Add Gmail account"}
+          </button>
+        )}
+        <ul data-testid="account-list">
+          {accounts.map((account) => (
+            <li key={account.id}>
+              {account.email}
+              <span> ({account.status})</span>
+            </li>
+          ))}
+        </ul>
+        {error && (
+          <p data-testid="account-error" role="alert">
+            {error.code}: {error.message}
+          </p>
+        )}
+      </aside>
       <section data-testid="thread-list" style={paneStyle} />
       <main data-testid="reading-pane" style={paneStyle} />
     </div>

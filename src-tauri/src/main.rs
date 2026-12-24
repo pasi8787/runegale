@@ -1,12 +1,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[derive(Default)]
-struct AppState;
+mod commands;
+mod state;
+
+use tauri::Manager;
+
+use crate::state::AppState;
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState::default())
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .expect("app data directory could not be resolved");
+            let state = AppState::new(&data_dir)
+                .expect("account state could not be initialized; is the data directory writable?");
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::account_add_gmail,
+            commands::account_list,
+            commands::account_reconnect
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -2909,6 +2909,11 @@ dependencies = [
 name = "runegale"
 version = "0.1.0"
 dependencies = [
+ "runegale-domain",
+ "runegale-gmail",
+ "runegale-store",
+ "rusqlite",
+ "serde",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
@@ -2927,10 +2932,13 @@ dependencies = [
  "rand",
  "reqwest",
  "runegale-domain",
+ "runegale-store",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
