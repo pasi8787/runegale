@@ -187,6 +187,7 @@ async fn add_flow_persists_account_and_vault_entry_and_returns_no_tokens() {
     let (open_url, mut url_rx) = capture_open_url();
     let flow = ConnectFlow::new(
         "test-client-id",
+        "test-client-secret",
         Arc::new(vault.clone()),
         fake_api_factory("alice@example.com"),
         db.conn.clone(),
@@ -244,6 +245,9 @@ async fn add_flow_persists_account_and_vault_entry_and_returns_no_tokens() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].body.contains("grant_type=authorization_code"));
     assert!(requests[0].body.contains("code_verifier="));
+    assert!(requests[0]
+        .body
+        .contains("client_secret=test-client-secret"));
 }
 
 #[tokio::test]
@@ -277,6 +281,7 @@ async fn revoked_refresh_token_sets_only_that_account_reauth_required() {
     .await;
     let flow = ConnectFlow::new(
         "test-client-id",
+        "test-client-secret",
         Arc::new(vault.clone()),
         unused_api_factory(),
         db.conn.clone(),
@@ -313,6 +318,9 @@ async fn revoked_refresh_token_sets_only_that_account_reauth_required() {
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].body.contains("grant_type=refresh_token"));
+    assert!(requests[0]
+        .body
+        .contains("client_secret=test-client-secret"));
 }
 
 #[tokio::test]
@@ -339,6 +347,7 @@ async fn reconnect_reruns_flow_for_existing_account() {
     let (open_url, mut url_rx) = capture_open_url();
     let flow = ConnectFlow::new(
         "test-client-id",
+        "test-client-secret",
         Arc::new(vault.clone()),
         fake_api_factory("alice@example.com"),
         db.conn.clone(),
@@ -389,6 +398,7 @@ async fn cancel_or_timeout_leaves_no_partial_account() {
     let server = StubTokenServer::start(vec![]).await;
     let flow = ConnectFlow::new(
         "test-client-id",
+        "test-client-secret",
         Arc::new(vault.clone()),
         unused_api_factory(),
         db.conn.clone(),
@@ -417,6 +427,7 @@ async fn cancel_or_timeout_leaves_no_partial_account() {
     let (open_url, mut url_rx) = capture_open_url();
     let flow = ConnectFlow::new(
         "test-client-id",
+        "test-client-secret",
         Arc::new(vault.clone()),
         unused_api_factory(),
         db.conn.clone(),
@@ -472,6 +483,7 @@ async fn reconnect_with_changed_google_account_rekeys_the_vault_entry() {
     let (open_url, mut url_rx) = capture_open_url();
     let flow = ConnectFlow::new(
         "test-client-id",
+        "test-client-secret",
         Arc::new(vault.clone()),
         fake_api_factory("bob@example.com"),
         db.conn.clone(),
@@ -520,6 +532,7 @@ async fn browser_open_failure_surfaces_immediately() {
     });
     let flow = ConnectFlow::new(
         "test-client-id",
+        "test-client-secret",
         Arc::new(vault.clone()),
         unused_api_factory(),
         db.conn.clone(),
@@ -538,4 +551,34 @@ async fn browser_open_failure_surfaces_immediately() {
         .expect("list accounts")
         .is_empty());
     assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn missing_client_secret_fails_before_consent() {
+    let db = TempDb::new();
+    let vault = MemoryVault::default();
+    let server = StubTokenServer::start(vec![]).await;
+    let (open_url, mut url_rx) = capture_open_url();
+    let flow = ConnectFlow::new(
+        "test-client-id",
+        "",
+        Arc::new(vault.clone()),
+        unused_api_factory(),
+        db.conn.clone(),
+        open_url,
+        fixed_clock(),
+    )
+    .with_token_endpoint(server.endpoint())
+    .with_callback_timeout(Duration::from_secs(10));
+
+    let error = flow
+        .connect()
+        .await
+        .expect_err("a client id without a secret must fail the flow");
+    assert_eq!(error.code(), "missing_client_secret");
+    assert!(url_rx.try_recv().is_err(), "no consent URL may be opened");
+    assert!(server.requests().is_empty());
+    assert!(AccountRepo::list(&db.conn.lock().expect("db lock"))
+        .expect("list accounts")
+        .is_empty());
 }

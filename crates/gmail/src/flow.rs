@@ -52,6 +52,7 @@ const LOG_SAFE_PARAM_KEYS: [&str; 2] = ["code", "status"];
 /// row. Never returns token material to callers.
 pub struct ConnectFlow<G: GmailApi> {
     client_id: String,
+    client_secret: String,
     vault: Arc<dyn TokenVault>,
     api_factory: ApiFactory<G>,
     db: Arc<Mutex<Connection>>,
@@ -65,6 +66,7 @@ pub struct ConnectFlow<G: GmailApi> {
 impl<G: GmailApi> ConnectFlow<G> {
     pub fn new(
         client_id: impl Into<String>,
+        client_secret: impl Into<String>,
         vault: Arc<dyn TokenVault>,
         api_factory: ApiFactory<G>,
         db: Arc<Mutex<Connection>>,
@@ -73,6 +75,7 @@ impl<G: GmailApi> ConnectFlow<G> {
     ) -> Self {
         Self {
             client_id: client_id.into(),
+            client_secret: client_secret.into(),
             vault,
             api_factory,
             db,
@@ -137,6 +140,9 @@ impl<G: GmailApi> ConnectFlow<G> {
         if self.client_id.is_empty() {
             return Err(FlowError::MissingClientId);
         }
+        if self.client_secret.is_empty() {
+            return Err(FlowError::MissingClientSecret);
+        }
         let state = oauth::generate_state();
         let pkce = oauth::PkcePair::generate();
         let receiver = CallbackReceiver::bind(self.callback_port, self.callback_timeout)
@@ -150,7 +156,8 @@ impl<G: GmailApi> ConnectFlow<G> {
         // The consented account's email is unknown until the profile call; the
         // unkeyed store defers the vault write so the refresh token lands under
         // the final email even when reconnect consents a different account.
-        let mut store = TokenStore::unkeyed(self.client_id.clone(), self.vault.clone());
+        let mut store = TokenStore::unkeyed(self.client_id.clone(), self.vault.clone())
+            .with_client_secret(self.client_secret.clone());
         if let Some(endpoint) = &self.token_endpoint {
             store = store.with_token_endpoint(endpoint.clone());
         }
@@ -237,7 +244,8 @@ impl<G: GmailApi> ConnectFlow<G> {
     }
 
     fn new_store(&self, email: &str) -> TokenStore<Arc<dyn TokenVault>> {
-        let mut store = TokenStore::new(email, &self.client_id, self.vault.clone());
+        let mut store = TokenStore::new(email, &self.client_id, self.vault.clone())
+            .with_client_secret(self.client_secret.clone());
         if let Some(endpoint) = &self.token_endpoint {
             store = store.with_token_endpoint(endpoint.clone());
         }
@@ -275,6 +283,7 @@ fn new_account_id() -> String {
 #[derive(Debug)]
 pub enum FlowError {
     MissingClientId,
+    MissingClientSecret,
     Loopback(LoopbackError),
     Token(TokenError),
     Profile(ApiError),
@@ -289,6 +298,7 @@ impl FlowError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::MissingClientId => "missing_client_id",
+            Self::MissingClientSecret => "missing_client_secret",
             Self::Loopback(
                 LoopbackError::Cancelled | LoopbackError::AccessDenied | LoopbackError::StateMismatch,
             ) => "cancelled",

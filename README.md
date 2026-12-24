@@ -15,14 +15,21 @@ npm test         # frontend tests (vitest)
 npm run lint     # frontend type-check (tsc --noEmit)
 ```
 
-### Google OAuth client id
+### Google OAuth credentials
 
-The app compiles the Google Client ID in at build time from the
-`RUNEGALE_GOOGLE_CLIENT_ID` environment variable (there is no default).
-Set it before `npm run dev` / `npm run build`:
+The app compiles the Google Client ID and Client Secret in at build time from
+the `RUNEGALE_GOOGLE_CLIENT_ID` and `RUNEGALE_GOOGLE_CLIENT_SECRET`
+environment variables (there are no defaults). Google's token endpoint
+requires the client secret even for PKCE flows on a Desktop-type client;
+per Google's installed-app guidance the secret of such a client is not
+treated as a confidential value, but the values are baked into the binary
+and must never be committed to the repository. Set them before
+`npm run dev` / `npm run build`:
 
 ```bash
-RUNEGALE_GOOGLE_CLIENT_ID=<client-id> npm run dev
+RUNEGALE_GOOGLE_CLIENT_ID=<client-id> \
+  RUNEGALE_GOOGLE_CLIENT_SECRET=<client-secret> \
+  npm run dev
 ```
 
 ### Layout notes

@@ -80,6 +80,7 @@ struct ErrorBody {
 pub struct TokenStore<V> {
     email: String,
     client_id: String,
+    client_secret: String,
     vault: V,
     http: reqwest::Client,
     token_endpoint: String,
@@ -109,6 +110,7 @@ impl<V: TokenVault> TokenStore<V> {
         Self {
             email: email.into(),
             client_id: client_id.into(),
+            client_secret: String::new(),
             vault,
             http: reqwest::Client::builder()
                 .timeout(HTTP_TIMEOUT)
@@ -132,6 +134,13 @@ impl<V: TokenVault> TokenStore<V> {
 
     pub fn with_token_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.token_endpoint = endpoint.into();
+        self
+    }
+
+    /// Google's token endpoint requires the client secret for both the
+    /// authorization-code and refresh_token grants; empty means unset.
+    pub fn with_client_secret(mut self, client_secret: impl Into<String>) -> Self {
+        self.client_secret = client_secret.into();
         self
     }
 
@@ -160,8 +169,13 @@ impl<V: TokenVault> TokenStore<V> {
         code_verifier: &str,
         redirect_uri: &str,
     ) -> Result<String, TokenError> {
-        let params =
-            build_token_exchange_params(&self.client_id, code, code_verifier, redirect_uri);
+        let params = build_token_exchange_params(
+            &self.client_id,
+            code,
+            code_verifier,
+            redirect_uri,
+            self.client_secret_param(),
+        );
         let response = self.request_token(&params).await?;
         self.apply(response, None).await
     }
@@ -185,13 +199,20 @@ impl<V: TokenVault> TokenStore<V> {
             .load(&self.email)?
             .ok_or(TokenError::Vault(VaultError::NoEntry))?;
         let current_scope = stored.scope.clone();
-        let params = vec![
+        let mut params = vec![
             ("client_id".to_owned(), self.client_id.clone()),
             ("refresh_token".to_owned(), stored.refresh_token),
             ("grant_type".to_owned(), "refresh_token".to_owned()),
         ];
+        if let Some(client_secret) = self.client_secret_param() {
+            params.push(("client_secret".to_owned(), client_secret.to_owned()));
+        }
         let response = self.request_token(&params).await?;
         self.apply(response, current_scope).await
+    }
+
+    fn client_secret_param(&self) -> Option<&str> {
+        (!self.client_secret.is_empty()).then_some(self.client_secret.as_str())
     }
 
     fn now(&self) -> u64 {

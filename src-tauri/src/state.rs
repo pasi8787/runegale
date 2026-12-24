@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use runegale_gmail::api::TokenProvider;
 use runegale_gmail::client::GmailClient;
 use runegale_gmail::flow::{ConnectFlow, OpenUrlError};
-use runegale_gmail::oauth::google_client_id;
+use runegale_gmail::oauth::{google_client_id, google_client_secret};
 use runegale_gmail::tokens::system_time_ms;
 use runegale_gmail::vault::CredentialManagerVault;
 use runegale_store::open_db;
@@ -24,11 +24,14 @@ impl AppState {
         std::fs::create_dir_all(data_dir)?;
         let conn = open_db(&data_dir.join(DB_FILE_NAME))?;
         let db = Arc::new(Mutex::new(conn));
-        // An absent client id stays empty; the flow rejects it with
-        // `missing_client_id` instead of failing at startup.
+        // An absent client id or secret stays empty; the flow rejects them
+        // with `missing_client_id`/`missing_client_secret` instead of failing
+        // at startup.
         let client_id = google_client_id().unwrap_or_default().to_owned();
+        let client_secret = google_client_secret().unwrap_or_default().to_owned();
         let flow = ConnectFlow::new(
             client_id,
+            client_secret,
             Arc::new(CredentialManagerVault),
             Arc::new(|provider: Arc<dyn TokenProvider>| GmailClient::new(provider)),
             db.clone(),

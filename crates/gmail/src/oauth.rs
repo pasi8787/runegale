@@ -12,6 +12,10 @@ pub fn google_client_id() -> Option<&'static str> {
     option_env!("RUNEGALE_GOOGLE_CLIENT_ID")
 }
 
+pub fn google_client_secret() -> Option<&'static str> {
+    option_env!("RUNEGALE_GOOGLE_CLIENT_SECRET")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkcePair {
     verifier: String,
@@ -79,17 +83,24 @@ pub fn build_token_exchange_params(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    client_secret: Option<&str>,
 ) -> Vec<(String, String)> {
-    vec![
+    let mut params = vec![
         ("client_id", client_id),
         ("code", code),
         ("code_verifier", code_verifier),
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect()
+    ];
+    // Google's token endpoint answers 400 invalid_request without the client
+    // secret even for PKCE flows on Desktop-type clients.
+    if let Some(client_secret) = client_secret {
+        params.push(("client_secret", client_secret));
+    }
+    params
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 pub(crate) fn encode_component(value: &str) -> String {

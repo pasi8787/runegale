@@ -1,6 +1,6 @@
 use runegale_gmail::oauth::{
-    build_auth_url, build_token_exchange_params, generate_state, google_client_id, PkcePair,
-    AUTH_ENDPOINT, GMAIL_READONLY_SCOPE, TOKEN_ENDPOINT,
+    build_auth_url, build_token_exchange_params, generate_state, google_client_id,
+    google_client_secret, PkcePair, AUTH_ENDPOINT, GMAIL_READONLY_SCOPE, TOKEN_ENDPOINT,
 };
 
 #[test]
@@ -79,12 +79,13 @@ fn auth_url_contains_pkce_and_readonly_scope() {
 }
 
 #[test]
-fn token_exchange_params_cover_pkce_contract_without_secret() {
+fn token_exchange_params_omit_secret_when_unset() {
     let params = build_token_exchange_params(
         "test-client-id",
         "auth-code",
         "verifier-value",
         "http://127.0.0.1:54321/",
+        None,
     );
     let as_map: std::collections::BTreeMap<&str, &str> =
         params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -95,6 +96,33 @@ fn token_exchange_params_cover_pkce_contract_without_secret() {
     assert_eq!(as_map["client_id"], "test-client-id");
     assert!(!as_map.contains_key("client_secret"));
     assert_eq!(TOKEN_ENDPOINT, "https://oauth2.googleapis.com/token");
+}
+
+#[test]
+fn token_exchange_params_include_secret_when_set() {
+    let params = build_token_exchange_params(
+        "test-client-id",
+        "auth-code",
+        "verifier-value",
+        "http://127.0.0.1:54321/",
+        Some("test-client-secret"),
+    );
+    let as_map: std::collections::BTreeMap<&str, &str> =
+        params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(as_map["grant_type"], "authorization_code");
+    assert_eq!(as_map["code"], "auth-code");
+    assert_eq!(as_map["code_verifier"], "verifier-value");
+    assert_eq!(as_map["redirect_uri"], "http://127.0.0.1:54321/");
+    assert_eq!(as_map["client_id"], "test-client-id");
+    assert_eq!(as_map["client_secret"], "test-client-secret");
+}
+
+#[test]
+fn google_client_secret_is_none_without_env() {
+    assert!(
+        google_client_secret().is_none(),
+        "no client secret may be baked in without RUNEGALE_GOOGLE_CLIENT_SECRET"
+    );
 }
 
 #[test]
