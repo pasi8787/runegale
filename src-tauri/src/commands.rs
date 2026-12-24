@@ -34,14 +34,14 @@ impl From<&Account> for AccountDto {
 #[derive(Debug)]
 pub enum AccountError {
     Flow(FlowError),
-    Store(StoreError),
+    Store,
 }
 
 impl AccountError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Flow(error) => error.code(),
-            Self::Store(_) => "store",
+            Self::Store => "store",
         }
     }
 }
@@ -62,7 +62,7 @@ impl std::fmt::Display for AccountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Flow(error) => write!(f, "Gmail account flow failed: {}", error.code()),
-            Self::Store(_) => f.write_str("local account storage failed"),
+            Self::Store => f.write_str("local account storage failed"),
         }
     }
 }
@@ -77,7 +77,8 @@ impl From<FlowError> for AccountError {
 
 impl From<StoreError> for AccountError {
     fn from(error: StoreError) -> Self {
-        Self::Store(error)
+        tracing::warn!(error = %error, "account store error");
+        Self::Store
     }
 }
 

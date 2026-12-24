@@ -14,3 +14,5 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2.13.1", features = [] }
 tauri-plugin-opener = "2.7.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

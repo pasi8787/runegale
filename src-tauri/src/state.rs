@@ -78,7 +78,7 @@ impl std::fmt::Display for AppStateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(f, "data directory preparation failed: {error}"),
-            Self::Db(_) => f.write_str("account database could not be opened"),
+            Self::Db(error) => write!(f, "account database could not be opened: {error}"),
         }
     }
 }
