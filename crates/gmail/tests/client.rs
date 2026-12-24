@@ -173,10 +173,35 @@ async fn rate_limit_response_maps_to_retryable_code() {
         },
     })
     .to_string();
+    let user_rate_limited = serde_json::json!({
+        "error": {
+            "code": 403,
+            "message": "User rate limit exceeded",
+            "status": "PERMISSION_DENIED",
+            "errors": [
+                {
+                    "domain": "global",
+                    "reason": "userRateLimitExceeded",
+                    "message": "User rate limit exceeded",
+                },
+            ],
+        },
+    })
+    .to_string();
+    let resource_exhausted = serde_json::json!({
+        "error": {
+            "code": 403,
+            "message": "Quota exceeded for the current user",
+            "status": "RESOURCE_EXHAUSTED",
+        },
+    })
+    .to_string();
     let server = StubTokenServer::start(vec![
         (429, quota),
         (500, "boom".to_owned()),
         (403, rate_limited),
+        (403, user_rate_limited),
+        (403, resource_exhausted),
         (200, profile_json("me@example.com", "43")),
     ])
     .await;
@@ -202,6 +227,26 @@ async fn rate_limit_response_maps_to_retryable_code() {
 
     let error = client.profile().await.expect_err("403 rate limit must fail");
     assert_eq!(error.code(), ApiErrorCode::Quota);
+
+    let error = client
+        .profile()
+        .await
+        .expect_err("403 userRateLimitExceeded must fail");
+    assert_eq!(error.code(), ApiErrorCode::Quota);
+    assert_eq!(
+        error.params().get("retryable").map(String::as_str),
+        Some("true")
+    );
+
+    let error = client
+        .profile()
+        .await
+        .expect_err("403 RESOURCE_EXHAUSTED must fail");
+    assert_eq!(error.code(), ApiErrorCode::Quota);
+    assert_eq!(
+        error.params().get("retryable").map(String::as_str),
+        Some("true")
+    );
 
     let profile = client.profile().await.expect("recovery after errors");
     assert_eq!(profile.history_id, "43");

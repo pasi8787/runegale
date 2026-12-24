@@ -15,7 +15,28 @@ use crate::vault::{TokenVault, VaultError};
 
 /// Opens the consent URL in the system browser; injected so tests can capture
 /// the URL instead of leaving a browser behind.
-pub type OpenUrl = Arc<dyn Fn(&str) + Send + Sync>;
+pub type OpenUrl = Arc<dyn Fn(&str) -> Result<(), OpenUrlError> + Send + Sync>;
+
+/// Error from the injected browser opener; carries the platform opener's
+/// message so a failed browser launch surfaces immediately instead of the
+/// flow waiting out the consent timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenUrlError(String);
+
+impl OpenUrlError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for OpenUrlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OpenUrlError {}
 
 /// Builds the API client for a freshly exchanged token store; production
 /// passes a `GmailClient` factory, flow tests pass a fake.
@@ -120,11 +141,18 @@ impl<G: GmailApi> ConnectFlow<G> {
         let redirect_uri = receiver.redirect_uri();
         let auth_url =
             oauth::build_auth_url(&self.client_id, &redirect_uri, &state, pkce.challenge());
-        (self.open_url)(&auth_url);
+        (self.open_url)(&auth_url).map_err(FlowError::BrowserOpen)?;
         let authorization = receiver.wait(&state).await.map_err(FlowError::Loopback)?;
 
-        let email = existing.map(|account| account.email.clone()).unwrap_or_default();
-        let tokens = Arc::new(tokio::sync::Mutex::new(self.new_store(&email)));
+        // The consented account's email is unknown until the profile call; the
+        // unkeyed store defers the vault write so the refresh token lands under
+        // the final email even when reconnect consents a different account.
+        let mut store = TokenStore::unkeyed(self.client_id.clone(), self.vault.clone());
+        if let Some(endpoint) = &self.token_endpoint {
+            store = store.with_token_endpoint(endpoint.clone());
+        }
+        store.set_clock(self.now.clone());
+        let tokens = Arc::new(tokio::sync::Mutex::new(store));
         let provider = token_provider({
             let tokens = tokens.clone();
             move || {
@@ -156,6 +184,15 @@ impl<G: GmailApi> ConnectFlow<G> {
             email: profile.email_address,
             status: AccountStatus::Connected,
         };
+        // Reconnect under a different Google account must not leave the old
+        // account's refresh token behind under its email key.
+        if let Some(existing) = existing {
+            if existing.email != account.email {
+                self.vault
+                    .delete(&existing.email)
+                    .map_err(FlowError::Vault)?;
+            }
+        }
         tokens
             .lock()
             .await
@@ -211,6 +248,7 @@ pub enum FlowError {
     Store(StoreError),
     Vault(VaultError),
     AccountNotFound,
+    BrowserOpen(OpenUrlError),
 }
 
 impl FlowError {
@@ -229,6 +267,7 @@ impl FlowError {
             Self::Store(_) => "store",
             Self::Vault(_) => "vault",
             Self::AccountNotFound => "account_not_found",
+            Self::BrowserOpen(_) => "browser_open",
         }
     }
 }

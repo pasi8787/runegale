@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 use runegale_gmail::api::TokenProvider;
 use runegale_gmail::client::GmailClient;
-use runegale_gmail::flow::ConnectFlow;
+use runegale_gmail::flow::{ConnectFlow, OpenUrlError};
 use runegale_gmail::oauth::google_client_id;
 use runegale_gmail::tokens::system_time_ms;
 use runegale_gmail::vault::CredentialManagerVault;
@@ -50,9 +50,10 @@ impl AppState {
     }
 }
 
-fn open_in_browser(url: &str) {
+fn open_in_browser(url: &str) -> Result<(), OpenUrlError> {
     // Consent URLs are always https; the opener plugin enforces no scope here.
-    let _ = tauri_plugin_opener::open_url(url, None::<&str>);
+    tauri_plugin_opener::open_url(url, None::<&str>)
+        .map_err(|error| OpenUrlError::new(error.to_string()))
 }
 
 #[derive(Debug)]

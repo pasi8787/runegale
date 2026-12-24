@@ -11,7 +11,7 @@ use runegale_gmail::api::{
     GmailApi, HistoryPage, Label, Message, MessageFormat, MessagePage, Profile, Thread,
     ThreadPage, TokenProvider,
 };
-use runegale_gmail::flow::{ApiFactory, ConnectFlow, OpenUrl};
+use runegale_gmail::flow::{ApiFactory, ConnectFlow, OpenUrl, OpenUrlError};
 use runegale_gmail::tokens::{Clock, system_time_ms};
 use runegale_gmail::vault::{StoredToken, TokenVault};
 use runegale_store::{AccountRepo, open_db};
@@ -170,6 +170,7 @@ fn capture_open_url() -> (OpenUrl, tokio::sync::mpsc::UnboundedReceiver<String>)
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let open_url: OpenUrl = Arc::new(move |url: &str| {
         let _ = tx.send(url.to_owned());
+        Ok(())
     });
     (open_url, rx)
 }
@@ -279,7 +280,7 @@ async fn revoked_refresh_token_sets_only_that_account_reauth_required() {
         Arc::new(vault.clone()),
         unused_api_factory(),
         db.conn.clone(),
-        Arc::new(|_url: &str| {}),
+        Arc::new(|_url: &str| Ok(())),
         fixed_clock(),
     )
     .with_token_endpoint(server.endpoint());
@@ -391,7 +392,7 @@ async fn cancel_or_timeout_leaves_no_partial_account() {
         Arc::new(vault.clone()),
         unused_api_factory(),
         db.conn.clone(),
-        Arc::new(|_url: &str| {}),
+        Arc::new(|_url: &str| Ok(())),
         fixed_clock(),
     )
     .with_token_endpoint(server.endpoint())
@@ -444,5 +445,97 @@ async fn cancel_or_timeout_leaves_no_partial_account() {
         .load("alice@example.com")
         .expect("vault load")
         .is_none());
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn reconnect_with_changed_google_account_rekeys_the_vault_entry() {
+    let db = TempDb::new();
+    let alice = Account {
+        id: "acc-alice".to_owned(),
+        provider: Provider::Gmail,
+        email: "alice@example.com".to_owned(),
+        display_name: "alice@example.com".to_owned(),
+        status: AccountStatus::ReauthRequired,
+    };
+    AccountRepo::upsert(&db.conn.lock().expect("db lock"), &alice).expect("seed alice");
+    let alice_id = alice.id.clone();
+
+    let vault = MemoryVault::default();
+    vault.seed("alice@example.com", &stored_token("stale-refresh-token"));
+
+    let server = StubTokenServer::start(vec![(
+        200,
+        token_json("access-token-2", 3600, Some("refresh-token-2"), None),
+    )])
+    .await;
+    let (open_url, mut url_rx) = capture_open_url();
+    let flow = ConnectFlow::new(
+        "test-client-id",
+        Arc::new(vault.clone()),
+        fake_api_factory("bob@example.com"),
+        db.conn.clone(),
+        open_url,
+        fixed_clock(),
+    )
+    .with_token_endpoint(server.endpoint())
+    .with_callback_timeout(Duration::from_secs(10));
+    let flow = Arc::new(flow);
+    let task_flow = flow.clone();
+    let handle = tokio::spawn(async move { task_flow.reconnect(&alice_id).await });
+
+    let auth_url = url_rx.recv().await.expect("reconnect reopens consent");
+    let (port, state) = consent_redirect(&auth_url);
+    complete_consent(port, &state, "reconnect-code-2").await;
+
+    let account = handle
+        .await
+        .expect("reconnect task joins")
+        .expect("reconnect succeeds");
+    assert_eq!(account.id, alice.id, "reconnect keeps the account id");
+    assert_eq!(account.email, "bob@example.com");
+
+    // The old account's entry is deleted; the new one lives under the new email.
+    assert!(vault
+        .load("alice@example.com")
+        .expect("vault load")
+        .is_none());
+    let secret = vault.secret("bob@example.com");
+    assert!(secret.contains("refresh-token-2"));
+    assert!(!secret.contains("stale-refresh-token"));
+
+    let stored = AccountRepo::get(&db.conn.lock().expect("db lock"), &alice.id)
+        .expect("lookup alice")
+        .expect("alice row");
+    assert_eq!(stored.email, "bob@example.com");
+}
+
+#[tokio::test]
+async fn browser_open_failure_surfaces_immediately() {
+    let db = TempDb::new();
+    let vault = MemoryVault::default();
+    let server = StubTokenServer::start(vec![]).await;
+    let open_url: OpenUrl = Arc::new(|_url: &str| {
+        Err(OpenUrlError::new("no default browser registered"))
+    });
+    let flow = ConnectFlow::new(
+        "test-client-id",
+        Arc::new(vault.clone()),
+        unused_api_factory(),
+        db.conn.clone(),
+        open_url,
+        fixed_clock(),
+    )
+    .with_token_endpoint(server.endpoint())
+    .with_callback_timeout(Duration::from_secs(10));
+
+    let error = flow
+        .connect()
+        .await
+        .expect_err("browser open failure must fail the flow");
+    assert_eq!(error.code(), "browser_open");
+    assert!(AccountRepo::list(&db.conn.lock().expect("db lock"))
+        .expect("list accounts")
+        .is_empty());
     assert!(server.requests().is_empty());
 }

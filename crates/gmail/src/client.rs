@@ -206,7 +206,10 @@ fn map_error(
         params.insert("reason".to_owned(), reason);
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || (status == reqwest::StatusCode::FORBIDDEN && body.contains("rateLimitExceeded"))
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && (body.contains("rateLimitExceeded")
+                || body.contains("userRateLimitExceeded")
+                || body.contains("RESOURCE_EXHAUSTED")))
     {
         params.insert("retryable".to_owned(), "true".to_owned());
         return ApiError::new(ApiErrorCode::Quota, params);
