@@ -82,6 +82,18 @@ impl From<serde_json::Error> for StoreError {
     }
 }
 
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Db(error) => write!(f, "database error: {error}"),
+            Self::Json(error) => write!(f, "malformed stored data: {error}"),
+            Self::InvalidValue(value) => write!(f, "invalid stored value: {value}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRecord {
     pub id: String,
