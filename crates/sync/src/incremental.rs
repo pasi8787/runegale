@@ -21,8 +21,9 @@ pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 pub const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// Consecutive persistent (non-transient) API failures after which an
 /// incremental poll escalates to a full resync instead of backing off
-/// forever (#79). Transient errors (Quota/Network) never escalate here; they
-/// keep backing off until the next success.
+/// forever (#79). Transient errors (Quota/Network) never escalate here and
+/// never count toward the threshold; they keep backing off until the next
+/// success or a persistent error.
 const PERSISTENT_FAILURE_RESYNC_THRESHOLD: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,23 +63,29 @@ pub fn sync_health(backoff_until_ms: Option<i64>, now_ms: i64) -> SyncHealth {
 struct IncrementalProgress {
     phase: &'static str,
     attempts: u32,
+    persistent_attempts: u32,
 }
 
-fn incremental_progress_json(attempts: u32) -> String {
-    serde_json::to_string(&IncrementalProgress { phase: "incremental", attempts })
-        .expect("progress json is always serializable")
+fn incremental_progress_json(attempts: u32, persistent_attempts: u32) -> String {
+    serde_json::to_string(&IncrementalProgress {
+        phase: "incremental",
+        attempts,
+        persistent_attempts,
+    })
+    .expect("progress json is always serializable")
 }
 
-fn load_attempts(conn: &Connection, account_id: &str) -> Result<u32, SyncError> {
+#[derive(Debug, Default, Deserialize)]
+struct StoredProgress {
+    #[serde(default)]
+    attempts: u32,
+    #[serde(default)]
+    persistent_attempts: u32,
+}
+
+fn load_progress(conn: &Connection, account_id: &str) -> Result<StoredProgress, SyncError> {
     let state = SyncStateRepo::ensure(conn, account_id)?;
-    #[derive(Deserialize)]
-    struct Stored {
-        #[serde(default)]
-        attempts: u32,
-    }
-    Ok(serde_json::from_str::<Stored>(&state.progress_json)
-        .map(|s| s.attempts)
-        .unwrap_or(0))
+    Ok(serde_json::from_str::<StoredProgress>(&state.progress_json).unwrap_or_default())
 }
 
 struct PreparedRecord {
@@ -170,7 +177,7 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             self.account_id,
             Some(&new_history_id),
             state.initial_cursor_json.as_deref(),
-            &incremental_progress_json(0),
+            &incremental_progress_json(0, 0),
         )?;
         SyncStateRepo::set_backoff_until(&tx, self.account_id, None)?;
         tx.commit()?;
@@ -255,6 +262,12 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
         error: ApiError,
         now_ms: i64,
     ) -> Result<FetchOutcome, SyncError> {
+        // InvalidGrant must reach state.rs unchanged so the account flips to
+        // ReauthRequired and the worker exits; backing off or escalating it
+        // would trap the account in the poll loop (#79 review).
+        if error.code() == ApiErrorCode::InvalidGrant {
+            return Err(SyncError::Api(error));
+        }
         if error.code() == ApiErrorCode::NotFound
             && error.params().get("resource").map(String::as_str) == Some("history")
         {
@@ -265,15 +278,23 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             );
             return Ok(FetchOutcome::Resync);
         }
+        let progress = load_progress(self.conn, self.account_id)?;
+        let attempts = progress.attempts + 1;
         if matches!(error.code(), ApiErrorCode::Quota | ApiErrorCode::Network) {
-            return self.back_off(&error, now_ms, "rate limited or server error; backing off");
+            return self.back_off(
+                &error,
+                now_ms,
+                "rate limited or server error; backing off",
+                attempts,
+                progress.persistent_attempts,
+            );
         }
-        let attempts = load_attempts(self.conn, self.account_id)? + 1;
-        if attempts >= PERSISTENT_FAILURE_RESYNC_THRESHOLD {
+        let persistent_attempts = progress.persistent_attempts + 1;
+        if persistent_attempts >= PERSISTENT_FAILURE_RESYNC_THRESHOLD {
             delete_and_resync(self.conn, self.account_id)?;
             tracing::warn!(
                 account_id = self.account_id,
-                attempts,
+                persistent_attempts,
                 code = error.code().as_str(),
                 "persistent api error; cache wiped for full resync"
             );
@@ -283,6 +304,8 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             &error,
             now_ms,
             "persistent api error; backing off before resync escalation",
+            attempts,
+            persistent_attempts,
         )
     }
 
@@ -291,8 +314,9 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
         error: &ApiError,
         now_ms: i64,
         reason: &'static str,
+        attempts: u32,
+        persistent_attempts: u32,
     ) -> Result<FetchOutcome, SyncError> {
-        let attempts = load_attempts(self.conn, self.account_id)? + 1;
         let delay = self.next_delay(attempts);
         let backoff_until_ms = now_ms + i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
         SyncStateRepo::set_backoff_until(self.conn, self.account_id, Some(backoff_until_ms))?;
@@ -302,7 +326,7 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             self.account_id,
             state.history_id.as_deref(),
             state.initial_cursor_json.as_deref(),
-            &incremental_progress_json(attempts),
+            &incremental_progress_json(attempts, persistent_attempts),
         )?;
         AccountRepo::set_status(self.conn, self.account_id, AccountStatus::Syncing)?;
         tracing::warn!(

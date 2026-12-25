@@ -177,6 +177,12 @@ fn parse_failed_error() -> ApiError {
     ApiError::new(ApiErrorCode::ParseFailed, params_map)
 }
 
+fn invalid_grant_error() -> ApiError {
+    let mut params_map = BTreeMap::new();
+    params_map.insert("status".to_owned(), "401".to_owned());
+    ApiError::new(ApiErrorCode::InvalidGrant, params_map)
+}
+
 fn stale_history_error() -> ApiError {
     let mut params_map = BTreeMap::new();
     params_map.insert("resource".to_owned(), "history".to_owned());
@@ -419,9 +425,21 @@ fn thread_metadata(conn: &Connection, provider_thread_id: &str) -> (String, Stri
 fn persisted_attempts(conn: &Connection) -> u32 {
     #[derive(serde::Deserialize)]
     struct Stored {
+        #[serde(default)]
         attempts: u32,
     }
     serde_json::from_str::<Stored>(&read_state(conn).progress_json).expect("progress json").attempts
+}
+
+fn persisted_persistent_attempts(conn: &Connection) -> u32 {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        persistent_attempts: u32,
+    }
+    serde_json::from_str::<Stored>(&read_state(conn).progress_json)
+        .expect("progress json")
+        .persistent_attempts
 }
 
 fn account_status(conn: &Connection) -> AccountStatus {
@@ -792,6 +810,74 @@ async fn successful_poll_resets_persistent_failure_attempts() {
     let outcome = tick_backed(&fake, &mut db, NOW + 60_000).await;
     assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
     assert_eq!(persisted_attempts(&db.conn), 1);
+    assert_eq!(persisted_persistent_attempts(&db.conn), 1);
+
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW + 120_000).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
+    assert_eq!(persisted_persistent_attempts(&db.conn), 2, "below the escalation threshold");
+}
+
+#[tokio::test]
+async fn invalid_grant_surfaces_immediately_without_backoff() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
+    seed_initial(&mut db, &fake).await;
+
+    fake.queue_history(Err(invalid_grant_error()));
+    let mut rng = FixedRng(1_000);
+    let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .with_backoff(Duration::from_millis(1_000), Duration::from_millis(60_000))
+        .with_rng(&mut rng);
+    match poller.tick(NOW).await {
+        Ok(outcome) => panic!("invalid_grant must surface as Err, got {outcome:?}"),
+        Err(SyncError::Api(api_error)) => {
+            assert_eq!(api_error.code(), ApiErrorCode::InvalidGrant);
+        }
+        Err(other) => panic!("expected SyncError::Api(InvalidGrant), got {other:?}"),
+    }
+    assert_eq!(read_state(&db.conn).backoff_until_ms, None, "invalid_grant must not back off");
+    assert_eq!(persisted_attempts(&db.conn), 0, "invalid_grant must not consume attempts");
+}
+
+#[tokio::test]
+async fn transient_failures_do_not_count_toward_resync_escalation() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
+    seed_initial(&mut db, &fake).await;
+
+    fake.queue_history(Err(quota_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
+
+    fake.queue_history(Err(quota_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW + 1_000).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
+    assert_eq!(persisted_attempts(&db.conn), 2);
+    assert_eq!(persisted_persistent_attempts(&db.conn), 0);
+
+    // Two transient failures plus one persistent one must not escalate:
+    // only persistent attempts count toward the threshold.
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW + 3_000).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }), "3 total but 1 persistent: no escalation");
+    assert_eq!(persisted_attempts(&db.conn), 3);
+    assert_eq!(persisted_persistent_attempts(&db.conn), 1);
+
+    // Persistent failures then escalate on their own threshold (3).
+    fake.queue_history(Err(parse_failed_error()));
+    let until = read_state(&db.conn).backoff_until_ms.expect("backoff persisted");
+    let outcome = tick_backed(&fake, &mut db, until).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
+    assert_eq!(persisted_persistent_attempts(&db.conn), 2);
+
+    let until = read_state(&db.conn).backoff_until_ms.expect("backoff persisted");
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, until).await;
+    assert_eq!(outcome, PollOutcome::ResyncRequested);
+    assert_eq!(persisted_persistent_attempts(&db.conn), 0, "resync wipes the progress row");
 }
 
 #[tokio::test]

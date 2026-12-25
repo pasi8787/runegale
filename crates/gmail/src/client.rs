@@ -193,7 +193,7 @@ fn list_params(
 fn network_error(error: reqwest::Error) -> ApiError {
     let mut params = BTreeMap::new();
     params.insert("retryable".to_owned(), "true".to_owned());
-    params.insert("detail".to_owned(), error.to_string());
+    params.insert("detail".to_owned(), redact::scrub_query_secrets(&error.to_string()));
     ApiError::new(ApiErrorCode::Network, params)
 }
 
@@ -251,4 +251,5 @@ fn error_message(body: &str) -> Option<String> {
         .ok()?
         .error?
         .message
+        .map(|message| redact::scrub_query_secrets(&message))
 }

@@ -86,6 +86,34 @@ async fn parse_failure_detail_does_not_embed_response_text() {
 }
 
 #[tokio::test]
+async fn error_reason_scrubs_embedded_secrets() {
+    let body = serde_json::json!({
+        "error": {
+            "code": 400,
+            "message": "redirect_uri_mismatch https://example.com/cb?code=ya29.secret-material&state=xyz",
+            "status": "INVALID_ARGUMENT",
+        },
+    })
+    .to_string();
+    let server = StubTokenServer::start(vec![(400, body)]).await;
+    let client = client_for(&server, "token");
+
+    let error = client.profile().await.expect_err("400 must fail");
+    assert_eq!(error.code(), ApiErrorCode::ParseFailed);
+    let reason = error
+        .params()
+        .get("reason")
+        .map(String::as_str)
+        .expect("reason param");
+    assert!(
+        !reason.contains("ya29.secret-material"),
+        "secret query value leaked into reason: {reason}"
+    );
+    assert!(reason.contains("state=xyz"), "non-secret values survive: {reason}");
+    assert!(reason.contains("[REDACTED]"), "secret slot is redacted: {reason}");
+}
+
+#[tokio::test]
 async fn list_threads_builds_expected_url_and_parses_page() {
     let page = serde_json::json!({
         "threads": [

@@ -280,7 +280,10 @@ fn reject(status: reqwest::StatusCode, body: &str) -> TokenError {
         Ok(parsed) if parsed.error.as_deref() == Some("invalid_grant") => {
             let mut params = BTreeMap::new();
             if let Some(description) = parsed.error_description {
-                params.insert("error_description".to_owned(), description);
+                params.insert(
+                    "error_description".to_owned(),
+                    redact::scrub_query_secrets(&description),
+                );
             }
             TokenError::InvalidGrant(ApiError::new(ApiErrorCode::InvalidGrant, params))
         }

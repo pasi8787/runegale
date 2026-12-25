@@ -194,13 +194,29 @@ async fn invalid_grant_maps_to_invalid_grant_code() {
     );
     let server = common::StubTokenServer::start(vec![(
         400,
-        r#"{"error":"invalid_grant","error_description":"Bad refresh token"}"#.to_owned(),
+        r#"{"error":"invalid_grant","error_description":"token revoked, callback https://x.example/cb?code=ya29.secret-material&state=xyz"}"#
+            .to_owned(),
     )])
     .await;
     let mut store = test_store(vault, &server);
     let error = store.refresh().await.expect_err("invalid_grant must fail");
     assert_eq!(error.code(), Some(ApiErrorCode::InvalidGrant));
-    assert!(matches!(error, TokenError::InvalidGrant(_)));
+    let TokenError::InvalidGrant(api_error) = &error else {
+        unreachable!("invalid_grant must carry the api error");
+    };
+    let description = api_error
+        .params()
+        .get("error_description")
+        .map(String::as_str)
+        .expect("error_description param");
+    assert!(
+        !description.contains("ya29.secret-material"),
+        "secret query value leaked into error_description: {description}"
+    );
+    assert!(
+        description.contains("state=xyz"),
+        "non-secret values survive: {description}"
+    );
 }
 
 #[cfg(windows)]
