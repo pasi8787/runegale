@@ -33,6 +33,7 @@ impl AppState {
     pub fn new(data_dir: &Path) -> Result<Self, AppStateError> {
         std::fs::create_dir_all(data_dir)?;
         let conn = open_db(&data_dir.join(DB_FILE_NAME))?;
+        conn.busy_timeout(DB_BUSY_TIMEOUT)?;
         let db = Arc::new(Mutex::new(conn));
         // An absent client id or secret stays empty; the flow rejects them
         // with `missing_client_id`/`missing_client_secret` instead of failing
