@@ -94,6 +94,8 @@ pub struct InitialCursor {
     pub messages_fetched: u64,
     #[serde(default)]
     pub threads_total_estimate: u64,
+    #[serde(default)]
+    pub completed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
@@ -470,6 +472,7 @@ async fn run_phase_c<A: GmailApi>(
     }
 
     let tx = conn.transaction()?;
+    cursor.completed = true;
     let progress = ProgressState {
         phase: PHASE_INITIAL.to_string(),
         stage: Stage::Done,

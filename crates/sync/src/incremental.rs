@@ -15,7 +15,7 @@ use runegale_store::{
     delete_and_resync,
 };
 
-use crate::initial::{MessageStoreOutcome, SyncError, store_message, thread_record};
+use crate::initial::{InitialCursor, MessageStoreOutcome, SyncError, store_message, thread_record};
 
 pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 pub const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -140,6 +140,11 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
         let Some(start_history_id) = state.history_id.clone() else {
             return Ok(PollOutcome::NeedsInitialSync);
         };
+        // A phase-C abort leaves history_id persisted; without the completion
+        // flag the poller would commit empty batches and report UpToDate (#78).
+        if !initial_sync_completed(state.initial_cursor_json.as_deref()) {
+            return Ok(PollOutcome::NeedsInitialSync);
+        }
 
         let (records, new_history_id) =
             match self.fetch_history(&start_history_id, now_ms).await? {
@@ -289,6 +294,12 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             None => backoff::next_delay(exponent, self.base_delay, self.max_delay),
         }
     }
+}
+
+fn initial_sync_completed(cursor_json: Option<&str>) -> bool {
+    cursor_json
+        .and_then(|json| serde_json::from_str::<InitialCursor>(json).ok())
+        .is_some_and(|cursor| cursor.completed)
 }
 
 fn apply_record(

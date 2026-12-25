@@ -15,10 +15,14 @@ use runegale_gmail::api::{
     GmailApi, HistoryPage, Label, Message, MessageBodyData, MessageFormat, MessageHeader,
     MessagePage, MessagePart, Profile, Thread, ThreadPage,
 };
-use runegale_store::{AccountRepo, open_db};
-use runegale_sync::{InitialCursor, InitialPhase, InitialSync, ProgressEvent, ProgressSink, SyncError};
+use runegale_store::{AccountRepo, SyncStateRepo, open_db};
+use runegale_sync::{
+    IncrementalSync, InitialCursor, InitialPhase, InitialSync, PollOutcome, ProgressEvent,
+    ProgressSink, SyncPoller, SyncError,
+};
 
 const ACCOUNT_ID: &str = "acct-1";
+const NOW: i64 = 1_700_000_000_000;
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -35,6 +39,7 @@ struct FakeState {
     repeat_page_token: Option<String>,
     list_calls: usize,
     get_calls: Vec<String>,
+    history_calls: usize,
 }
 
 #[derive(Default)]
@@ -109,6 +114,10 @@ impl FakeGmailApi {
     fn get_call_log(&self) -> Vec<String> {
         self.state.lock().unwrap().get_calls.clone()
     }
+
+    fn history_call_count(&self) -> usize {
+        self.state.lock().unwrap().history_calls
+    }
 }
 
 impl GmailApi for FakeGmailApi {
@@ -181,6 +190,7 @@ impl GmailApi for FakeGmailApi {
         _start_history_id: &str,
         _page_token: Option<&str>,
     ) -> Result<HistoryPage, ApiError> {
+        self.state.lock().unwrap().history_calls += 1;
         Ok(HistoryPage { history: vec![], next_page_token: None, history_id: None })
     }
 }
@@ -341,6 +351,10 @@ fn read_history_id(conn: &Connection, account_id: &str) -> Option<String> {
         |r| r.get(0),
     )
     .ok()
+}
+
+fn account_status(conn: &Connection) -> AccountStatus {
+    AccountRepo::get(conn, ACCOUNT_ID).expect("account query").expect("account row").status
 }
 
 fn count_rows(conn: &Connection, sql: &str) -> i64 {
@@ -1026,4 +1040,82 @@ async fn phase_logs_record_elapsed_ms() {
             "log line for '{marker}' must include elapsed_ms: {line}"
         );
     }
+}
+
+#[tokio::test]
+async fn incremental_polling_is_blocked_while_initial_sync_is_incomplete() {
+    let mut db = setup();
+    let sink = NullSink;
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 2)
+        .with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]))
+        .with_thread(thread_with("t2", vec![inline_msg("m2", "t2", "two")]))
+        .fail_get_thread("t2");
+
+    // Phase A persists history_id; phase C aborts while fetching t2.
+    let result = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
+        sync.run().await
+    };
+    assert!(result.is_err(), "initial sync must fail mid phase C");
+    assert_eq!(read_history_id(&db.conn, ACCOUNT_ID).as_deref(), Some("history-42"));
+
+    let outcome = {
+        let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
+        poller.tick(NOW).await
+    };
+    assert_eq!(
+        outcome.expect("tick must not error"),
+        PollOutcome::NeedsInitialSync,
+        "an incomplete initial sync must never fall through to incremental polling"
+    );
+    assert_eq!(fake.history_call_count(), 0, "a refused poll must not call history.list");
+    assert_ne!(
+        account_status(&db.conn),
+        AccountStatus::UpToDate,
+        "an incomplete mailbox must not report UpToDate"
+    );
+}
+
+#[tokio::test]
+async fn incremental_polling_runs_after_initial_sync_completes() {
+    let mut db = setup();
+    let sink = NullSink;
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 1)
+        .with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
+        sync.run().await.expect("sync should succeed");
+    }
+
+    let outcome = {
+        let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
+        poller.tick(NOW).await
+    };
+    assert_eq!(outcome.expect("tick should succeed"), PollOutcome::UpToDate);
+}
+
+#[tokio::test]
+async fn legacy_cursor_without_completion_flag_blocks_incremental_polling() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2 WHERE account_id = ?3",
+            params!["history-42", r#"{"messages_fetched":3}"#, ACCOUNT_ID],
+        )
+        .expect("write legacy cursor");
+
+    let fake = FakeGmailApi::new().with_profile("history-42", 0);
+    let outcome = {
+        let mut sync = IncrementalSync::new(&fake, &mut db.conn, ACCOUNT_ID);
+        sync.run(NOW, false).await
+    };
+    assert_eq!(
+        outcome.expect("poll must not error"),
+        PollOutcome::NeedsInitialSync,
+        "a cursor written before the completion flag existed must count as incomplete"
+    );
+    assert_eq!(fake.history_call_count(), 0);
 }

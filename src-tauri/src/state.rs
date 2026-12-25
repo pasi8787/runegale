@@ -20,6 +20,8 @@ use tauri::AppHandle;
 
 const DB_FILE_NAME: &str = "runegale.sqlite3";
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+const INITIAL_RETRY_BASE: Duration = Duration::from_secs(30);
+const INITIAL_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// Everything the account commands need; built once at startup and shared
 /// across all IPC calls.
@@ -200,15 +202,26 @@ impl SyncEngine {
         self.set_status(&account_id, AccountStatus::Syncing).await;
         status.transition(&account_id, AccountStatus::Syncing);
 
-        match self
-            .initial_sync_with_status(&api, &account_id, &sink, &status)
-            .await
-        {
-            InitialOutcome::Done | InitialOutcome::Failed => {}
-            InitialOutcome::InvalidGrant => {
-                self.finish(&account_id);
-                return;
-            }
+        let mut initial_outcome =
+            self.initial_sync_with_status(&api, &account_id, &sink, &status).await;
+        // A failed initial sync must never reach the poll loop: the mailbox is
+        // incomplete and every tick would report UpToDate (#78).
+        let mut attempt = 0u32;
+        while initial_outcome == InitialOutcome::Failed {
+            attempt = attempt.saturating_add(1);
+            let delay = initial_retry_delay(attempt);
+            tracing::warn!(
+                attempt,
+                delay_ms = delay.as_millis(),
+                "initial sync failed; retrying after backoff"
+            );
+            tokio::time::sleep(delay).await;
+            initial_outcome =
+                self.initial_sync_with_status(&api, &account_id, &sink, &status).await;
+        }
+        if initial_outcome == InitialOutcome::InvalidGrant {
+            self.finish(&account_id);
+            return;
         }
 
         loop {
@@ -372,6 +385,11 @@ fn token_error_to_api_error(error: TokenError) -> ApiError {
             ApiError::new(ApiErrorCode::Network, BTreeMap::new())
         }
     }
+}
+
+fn initial_retry_delay(attempt: u32) -> Duration {
+    let factor = 1u32.checked_shl(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
+    INITIAL_RETRY_BASE.saturating_mul(factor).min(INITIAL_RETRY_MAX)
 }
 
 fn is_invalid_grant(error: &SyncError) -> bool {
