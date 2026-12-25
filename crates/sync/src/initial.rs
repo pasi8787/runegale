@@ -2,6 +2,8 @@ use std::fmt;
 use std::time::Instant;
 
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use encoding_rs::Encoding;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -421,6 +423,7 @@ async fn run_phase_c<A: GmailApi>(
             .await?;
 
         let tx = conn.transaction()?;
+        ThreadRepo::upsert(&tx, &thread_record(account_id, &thread))?;
         let mut stored_in_thread = 0u64;
         for message in &thread.messages {
             match store_message(&tx, account_id, provider_thread_id, message)? {
@@ -489,11 +492,7 @@ fn thread_record(account_id: &str, thread: &Thread) -> ThreadRecord {
         account_id: account_id.to_string(),
         provider_thread_id: thread.id.clone(),
         subject: thread_subject(thread),
-        snippet: thread
-            .messages
-            .first()
-            .and_then(|m| m.snippet.clone())
-            .unwrap_or_default(),
+        snippet: thread_snippet(thread),
         latest_date_ms: thread_latest_date(thread),
     }
 }
@@ -501,10 +500,21 @@ fn thread_record(account_id: &str, thread: &Thread) -> ThreadRecord {
 fn thread_subject(thread: &Thread) -> String {
     thread
         .messages
-        .first()
-        .and_then(|m| m.payload.as_ref())
-        .and_then(|p| find_header(&p.headers, "Subject"))
+        .iter()
+        .filter_map(|message| message.payload.as_ref())
+        .filter_map(|payload| find_header(&payload.headers, "Subject"))
+        .find(|subject| !subject.is_empty())
         .unwrap_or_default()
+}
+
+fn thread_snippet(thread: &Thread) -> String {
+    thread
+        .messages
+        .iter()
+        .filter_map(|message| message.snippet.as_deref())
+        .find(|snippet| !snippet.is_empty())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn thread_latest_date(thread: &Thread) -> i64 {
@@ -672,14 +682,8 @@ impl MimeBuilder {
             }
             out.push_str(&format!("--{boundary}--\n"));
         } else {
-            let is_attachment = part.filename.is_some()
-                || part
-                    .body
-                    .as_ref()
-                    .and_then(|b| b.attachment_id.as_ref())
-                    .is_some();
             out.push_str(&format!("Content-Type: {mime}\n"));
-            if is_attachment {
+            if is_attachment_part(part) {
                 match &part.filename {
                     Some(fname) => out
                         .push_str(&format!("Content-Disposition: attachment; filename=\"{fname}\"\n")),
@@ -700,8 +704,9 @@ impl MimeBuilder {
                     .as_ref()
                     .and_then(|b| b.data.as_deref())
                     .unwrap_or("");
-                let decoded = decode_inline_body(data).ok_or(MalformedMessage)?;
-                out.push_str("Content-Transfer-Encoding: 8bit\n\n");
+                let bytes = decode_base64_body(data).ok_or(MalformedMessage)?;
+                let (decoded, transfer_encoding) = decode_inline_body(&bytes, part)?;
+                out.push_str(&format!("Content-Transfer-Encoding: {transfer_encoding}\n\n"));
                 out.push_str(&decoded);
                 out.push('\n');
                 self.parts.push(DecodedPart {
@@ -718,14 +723,71 @@ impl MimeBuilder {
     }
 }
 
-fn decode_inline_body(data: &str) -> Option<String> {
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+fn is_attachment_part(part: &MessagePart) -> bool {
+    match find_header(&part.headers, "Content-Disposition") {
+        Some(value) => value.to_ascii_lowercase().starts_with("attachment"),
+        None => part.filename.is_some(),
+    }
+}
+
+fn content_type_param(value: &str, name: &str) -> Option<String> {
+    value.split(';').skip(1).find_map(|param| {
+        let (key, val) = param.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| val.trim().trim_matches('"').to_owned())
+    })
+}
+
+fn decode_base64_body(data: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+    let cleaned: Vec<u8> = data
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
     for engine in [URL_SAFE_NO_PAD, URL_SAFE, STANDARD] {
-        if let Ok(bytes) = engine.decode(data) {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        if let Ok(bytes) = engine.decode(&cleaned) {
+            return Some(bytes);
         }
     }
     None
+}
+
+fn decode_inline_body(
+    bytes: &[u8],
+    part: &MessagePart,
+) -> Result<(String, &'static str), MalformedMessage> {
+    if is_text_mime(part) {
+        let charset = find_header(&part.headers, "Content-Type")
+            .as_deref()
+            .and_then(|content_type| content_type_param(content_type, "charset"));
+        return match charset.and_then(|label| Encoding::for_label(label.as_bytes())) {
+            Some(encoding) => {
+                let (text, _, had_errors) = encoding.decode(bytes);
+                if had_errors {
+                    Err(MalformedMessage)
+                } else {
+                    Ok((text.into_owned(), "8bit"))
+                }
+            }
+            None => std::str::from_utf8(bytes)
+                .map(|text| (text.to_owned(), "8bit"))
+                .map_err(|_| MalformedMessage),
+        };
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok((text.to_owned(), "8bit")),
+        // Inline binary that is not valid UTF-8 (e.g. a CID image): keep it losslessly.
+        Err(_) => Ok((STANDARD.encode(bytes), "base64")),
+    }
+}
+
+fn is_text_mime(part: &MessagePart) -> bool {
+    part.mime_type
+        .as_deref()
+        .unwrap_or("text/plain")
+        .to_ascii_lowercase()
+        .starts_with("text/")
 }
 
 fn find_header(headers: &[MessageHeader], name: &str) -> Option<String> {

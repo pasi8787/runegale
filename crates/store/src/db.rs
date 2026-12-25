@@ -4,6 +4,10 @@ use rusqlite::{Connection, params};
 
 const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../migrations/0001_init.sql")),
+    (
+        "0002_message_parts_fts",
+        include_str!("../migrations/0002_message_parts_fts.sql"),
+    ),
 ];
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
