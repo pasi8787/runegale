@@ -2,7 +2,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::StubTokenServer;
+use common::{StubResponse, StubTokenServer};
 use runegale_domain::ApiErrorCode;
 use runegale_gmail::api::{token_provider, GmailApi, MessageFormat, DEFAULT_PAGE_SIZE};
 use runegale_gmail::backoff::{next_delay_with, Rng};
@@ -272,6 +272,85 @@ async fn rate_limit_response_maps_to_retryable_code() {
 
     let profile = client.profile().await.expect("recovery after errors");
     assert_eq!(profile.history_id, "43");
+}
+
+#[tokio::test]
+async fn quota_error_carries_retry_after_hints() {
+    let quota = serde_json::json!({
+        "error": {
+            "code": 429,
+            "message": "User rate limit exceeded",
+            "status": "RESOURCE_EXHAUSTED",
+        },
+    })
+    .to_string();
+    let hint_body = r#"{"error":{"code":403,"message":"User rate limit exceeded. Retry after 2026-12-26T12:00:00.5Z","status":"RESOURCE_EXHAUSTED"}}"#;
+    let legacy_hint_body = r#"{"error":{"code":429,"message":"User rate limit exceeded. Retry after 2026-12-26 12:00:00.5 UTC","status":"RESOURCE_EXHAUSTED"}}"#;
+    let garbage_header = serde_json::json!({
+        "error": {
+            "code": 429,
+            "message": "User rate limit exceeded",
+            "status": "RESOURCE_EXHAUSTED",
+        },
+    })
+    .to_string();
+    let server = StubTokenServer::start_responses(vec![
+        StubResponse::new(429, quota.clone()).with_header("Retry-After", "30"),
+        StubResponse::new(403, hint_body),
+        StubResponse::new(429, legacy_hint_body),
+        StubResponse::new(429, garbage_header).with_header("Retry-After", "later, please"),
+        StubResponse::new(429, quota),
+    ])
+    .await;
+    let client = client_for(&server, "token");
+
+    let error = client.profile().await.expect_err("429 must fail");
+    assert_eq!(error.code(), ApiErrorCode::Quota);
+    assert_eq!(
+        error.params().get("retry_after_secs").map(String::as_str),
+        Some("30")
+    );
+    assert_eq!(
+        error.params().get("retry_after_at_ms"),
+        None
+    );
+
+    let error = client.profile().await.expect_err("403 with hint must fail");
+    assert_eq!(error.code(), ApiErrorCode::Quota);
+    assert_eq!(
+        error.params().get("retry_after_at_ms").map(String::as_str),
+        Some("1798286400500")
+    );
+    assert_eq!(
+        error.params().get("retry_after_secs"),
+        None
+    );
+
+    let error = client
+        .profile()
+        .await
+        .expect_err("legacy timestamp hint must fail");
+    assert_eq!(
+        error.params().get("retry_after_at_ms").map(String::as_str),
+        Some("1798286400500")
+    );
+
+    let error = client.profile().await.expect_err("garbage header must fail");
+    assert_eq!(
+        error.params().get("retry_after_secs"),
+        None,
+        "unparseable Retry-After must not propagate"
+    );
+
+    let error = client.profile().await.expect_err("plain quota error must fail");
+    assert_eq!(
+        error.params().get("retry_after_secs"),
+        None
+    );
+    assert_eq!(
+        error.params().get("retry_after_at_ms"),
+        None
+    );
 }
 
 struct MaxRng;

@@ -79,6 +79,11 @@ impl GmailClient {
         );
         let response = self.http.execute(request).await.map_err(network_error)?;
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = response.text().await.map_err(network_error)?;
         tracing::debug!(status = status.as_u16(), "gmail api response");
         tracing::trace!(
@@ -86,7 +91,13 @@ impl GmailClient {
             "gmail api response body"
         );
         if !status.is_success() {
-            return Err(map_error(status, &body, resource, resource_id));
+            return Err(map_error(
+                status,
+                &body,
+                retry_after.as_deref(),
+                resource,
+                resource_id,
+            ));
         }
         serde_json::from_str(&body).map_err(|_| {
             let mut params = BTreeMap::new();
@@ -200,6 +211,7 @@ fn network_error(error: reqwest::Error) -> ApiError {
 fn map_error(
     status: reqwest::StatusCode,
     body: &str,
+    retry_after: Option<&str>,
     resource: &str,
     resource_id: Option<&str>,
 ) -> ApiError {
@@ -215,6 +227,14 @@ fn map_error(
                 || body.contains("RESOURCE_EXHAUSTED")))
     {
         params.insert("retryable".to_owned(), "true".to_owned());
+        // Retry-After hints travel as parsed numbers only; the raw header and
+        // body never reach params (#73 redaction).
+        if let Some(secs) = retry_after.and_then(|value| value.trim().parse::<u64>().ok()) {
+            params.insert("retry_after_secs".to_owned(), secs.to_string());
+        }
+        if let Some(at_ms) = retry_after_timestamp_ms(body) {
+            params.insert("retry_after_at_ms".to_owned(), at_ms.to_string());
+        }
         return ApiError::new(ApiErrorCode::Quota, params);
     }
     if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
@@ -234,6 +254,76 @@ fn map_error(
     // The domain has no generic 4xx code; ParseFailed is the only variant that
     // is neither retryable nor routed to reconnect/resync handling.
     ApiError::new(ApiErrorCode::ParseFailed, params)
+}
+
+const RETRY_AFTER_MARKER: &str = "Retry after ";
+
+/// Extracts the epoch-ms instant Gmail embeds in quota error messages as
+/// `Retry after <RFC3339 UTC | "YYYY-MM-DD HH:MM:SS[.frac] UTC">`.
+fn retry_after_timestamp_ms(body: &str) -> Option<i64> {
+    let rest = body.find(RETRY_AFTER_MARKER)? + RETRY_AFTER_MARKER.len();
+    parse_utc_timestamp_ms(body.get(rest..)?)
+}
+
+fn parse_utc_timestamp_ms(input: &str) -> Option<i64> {
+    let (date, rest) = input.split_once(|c: char| !(c.is_ascii_digit() || c == '-'))?;
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(['T', 't', ' ']).unwrap_or(rest);
+    let (time, _rest) = rest.split_once(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.'))?;
+    let mut parts = time.split(':');
+    let hour: u32 = parts.next()?.parse().ok()?;
+    let minute: u32 = parts.next()?.parse().ok()?;
+    let second_text = parts.next()?;
+    if parts.next().is_some() || hour > 23 || minute > 59 {
+        return None;
+    }
+    let (second_text, frac) = second_text.split_once('.').unwrap_or((second_text, ""));
+    let second: u32 = second_text.parse().ok()?;
+    if second > 60 {
+        return None;
+    }
+    let mut frac_ms = 0i64;
+    for (index, digit) in frac.chars().enumerate() {
+        if index == 3 {
+            break;
+        }
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        frac_ms = frac_ms * 10 + i64::from(digit.to_digit(10)?);
+    }
+    let days = days_from_civil(year, month, day)?;
+    let epoch_s = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
+    Some(epoch_s * 1_000 + frac_ms * scale_frac(frac))
+}
+
+fn scale_frac(frac: &str) -> i64 {
+    match frac.chars().count() {
+        0 => 0,
+        1 => 100,
+        2 => 10,
+        _ => 1,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let month = i64::from(month);
+    let day = i64::from(day);
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
 }
 
 fn error_message(body: &str) -> Option<String> {
