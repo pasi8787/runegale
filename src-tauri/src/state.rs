@@ -1,22 +1,32 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::Connection;
-use runegale_gmail::api::TokenProvider;
+use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode};
+use runegale_gmail::api::{TokenProvider, token_provider};
 use runegale_gmail::client::GmailClient;
 use runegale_gmail::flow::{ConnectFlow, OpenUrlError};
 use runegale_gmail::oauth::{google_client_id, google_client_secret};
-use runegale_gmail::tokens::system_time_ms;
+use runegale_gmail::tokens::{TokenError, TokenStore, system_time_ms};
 use runegale_gmail::vault::CredentialManagerVault;
-use runegale_store::open_db;
+use runegale_store::{AccountRepo, open_db};
+use runegale_sync::{
+    AccountStatusEvents, CheckNowEntry, InitialSync, PollOutcome, SyncError, SyncPoller,
+    TauriProgressSink, check_now_all,
+};
+use tauri::AppHandle;
 
 const DB_FILE_NAME: &str = "runegale.sqlite3";
+const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Everything the account commands need; built once at startup and shared
 /// across all IPC calls.
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
     flow: Arc<ConnectFlow<GmailClient>>,
+    engine: Arc<SyncEngine>,
 }
 
 impl AppState {
@@ -30,17 +40,19 @@ impl AppState {
         let client_id = google_client_id().unwrap_or_default().to_owned();
         let client_secret = google_client_secret().unwrap_or_default().to_owned();
         let flow = ConnectFlow::new(
-            client_id,
-            client_secret,
+            client_id.clone(),
+            client_secret.clone(),
             Arc::new(CredentialManagerVault),
             Arc::new(|provider: Arc<dyn TokenProvider>| GmailClient::new(provider)),
             db.clone(),
             Arc::new(open_in_browser),
             Arc::new(system_time_ms),
         );
+        let engine = SyncEngine::new(data_dir, client_id, client_secret)?;
         Ok(Self {
             db,
             flow: Arc::new(flow),
+            engine: Arc::new(engine),
         })
     }
 
@@ -50,6 +62,10 @@ impl AppState {
 
     pub fn flow(&self) -> &Arc<ConnectFlow<GmailClient>> {
         &self.flow
+    }
+
+    pub fn engine(&self) -> &Arc<SyncEngine> {
+        &self.engine
     }
 }
 
@@ -83,5 +99,308 @@ impl std::fmt::Display for AppStateError {
             Self::Io(error) => write!(f, "data directory preparation failed: {error}"),
             Self::Db(error) => write!(f, "account database could not be opened: {error}"),
         }
+    }
+}
+
+/// Owns the background sync tasks: resumable initial sync plus the 30 s
+/// incremental poller for every account that holds credentials (#62).
+pub struct SyncEngine {
+    // A dedicated connection behind an async mutex: the background tasks are
+    // `Send` futures, so they cannot hold the commands' std mutex guard
+    // across await points. WAL plus a busy timeout absorbs the write
+    // contention with the commands' connection.
+    db: tokio::sync::Mutex<Connection>,
+    vault: Arc<CredentialManagerVault>,
+    client_id: String,
+    client_secret: String,
+    running: Mutex<HashSet<String>>,
+}
+
+#[derive(PartialEq)]
+enum InitialOutcome {
+    Done,
+    InvalidGrant,
+    Failed,
+}
+
+impl SyncEngine {
+    pub fn new(
+        data_dir: &Path,
+        client_id: String,
+        client_secret: String,
+    ) -> Result<Self, AppStateError> {
+        let conn = open_db(&data_dir.join(DB_FILE_NAME))?;
+        conn.busy_timeout(DB_BUSY_TIMEOUT)?;
+        Ok(Self {
+            db: tokio::sync::Mutex::new(conn),
+            vault: Arc::new(CredentialManagerVault),
+            client_id,
+            client_secret,
+            running: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Spawns initial sync + poller for every account that can still refresh
+    /// its grant; reauth-required accounts wait for an explicit reconnect.
+    pub fn start_connected_accounts(self: &Arc<Self>, app: &AppHandle) {
+        let accounts = {
+            let conn = self.db.blocking_lock();
+            match AccountRepo::list(&conn) {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    tracing::error!(error = %error, "account list for sync startup failed");
+                    return;
+                }
+            }
+        };
+        for account in accounts {
+            if account.status == AccountStatus::ReauthRequired {
+                continue;
+            }
+            self.start_account(app, account);
+        }
+    }
+
+    pub fn start_account(self: &Arc<Self>, app: &AppHandle, account: Account) {
+        {
+            let mut running = self.running.lock().expect("engine running lock");
+            if !running.insert(account.id.clone()) {
+                return;
+            }
+        }
+        let engine = self.clone();
+        let app = app.clone();
+        // SyncPoller holds `&mut dyn Rng`, which is not Send, so the account
+        // task cannot live on tauri's shared runtime. It gets a dedicated
+        // thread plus its own current-thread runtime instead; the tokio
+        // mutex on the shared connection stays runtime-agnostic.
+        std::thread::Builder::new()
+            .name("runegale-sync".to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("sync runtime could not be built");
+                runtime.block_on(engine.run_account(app, account));
+            })
+            .expect("sync thread could not be spawned");
+    }
+
+    async fn run_account(self: &Arc<Self>, app: AppHandle, account: Account) {
+        let account_id = account.id.clone();
+        let status = crate::events::status_events(&app);
+        let sink = crate::events::progress_sink(&app);
+        let api = self.client_for(&account);
+
+        self.set_status(&account_id, AccountStatus::Syncing).await;
+        status.transition(&account_id, AccountStatus::Syncing);
+
+        match self
+            .initial_sync_with_status(&api, &account_id, &sink, &status)
+            .await
+        {
+            InitialOutcome::Done | InitialOutcome::Failed => {}
+            InitialOutcome::InvalidGrant => {
+                self.finish(&account_id);
+                return;
+            }
+        }
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(
+                runegale_sync::POLL_INTERVAL_MS as u64,
+            ))
+            .await;
+            let now_ms = system_time_ms() as i64;
+            let outcome = {
+                let mut conn = self.db.lock().await;
+                let mut poller = SyncPoller::new(&api, &mut conn, &account_id);
+                poller.tick(now_ms).await
+            };
+            match outcome {
+                Ok(PollOutcome::Applied { .. } | PollOutcome::UpToDate) => {
+                    self.set_status(&account_id, AccountStatus::UpToDate).await;
+                    status.transition(&account_id, AccountStatus::UpToDate);
+                }
+                Ok(PollOutcome::NotDue { .. } | PollOutcome::BackingOff { .. }) => {}
+                Ok(PollOutcome::BackedOff { .. }) => {
+                    // incremental sync persists the syncing-slowly state and
+                    // marks the account syncing; mirror it on the bus.
+                    status.transition(&account_id, AccountStatus::Syncing);
+                }
+                Ok(PollOutcome::NeedsInitialSync | PollOutcome::ResyncRequested) => {
+                    if self
+                        .initial_sync_with_status(&api, &account_id, &sink, &status)
+                        .await
+                        == InitialOutcome::InvalidGrant
+                    {
+                        self.finish(&account_id);
+                        return;
+                    }
+                }
+                Err(error) => {
+                    if is_invalid_grant(&error) {
+                        self.set_status(&account_id, AccountStatus::ReauthRequired).await;
+                        status.transition(&account_id, AccountStatus::ReauthRequired);
+                        self.finish(&account_id);
+                        return;
+                    }
+                    tracing::warn!(error = %error, "incremental poll failed");
+                    self.set_status(&account_id, AccountStatus::Error).await;
+                    status.transition(&account_id, AccountStatus::Error);
+                }
+            }
+        }
+    }
+
+    async fn initial_sync_with_status(
+        &self,
+        api: &GmailClient,
+        account_id: &str,
+        sink: &TauriProgressSink,
+        status: &AccountStatusEvents,
+    ) -> InitialOutcome {
+        let outcome = {
+            let mut conn = self.db.lock().await;
+            match InitialSync::new(api, &mut conn, account_id, sink).run().await {
+                Ok(_) => InitialOutcome::Done,
+                Err(error) if is_invalid_grant(&error) => InitialOutcome::InvalidGrant,
+                Err(error) => {
+                    tracing::warn!(error = %error, "initial sync failed");
+                    InitialOutcome::Failed
+                }
+            }
+        };
+        let status_value = match outcome {
+            InitialOutcome::Done => AccountStatus::UpToDate,
+            InitialOutcome::InvalidGrant => AccountStatus::ReauthRequired,
+            InitialOutcome::Failed => AccountStatus::Error,
+        };
+        self.set_status(account_id, status_value).await;
+        status.transition(account_id, status_value);
+        outcome
+    }
+
+    pub async fn check_now(&self, account_id: &str) -> Result<PollOutcome, SyncCheckError> {
+        let account = self.account(account_id).await?;
+        let api = self.client_for(&account);
+        let mut conn = self.db.lock().await;
+        let mut poller = SyncPoller::new(&api, &mut conn, account_id);
+        let now_ms = system_time_ms() as i64;
+        poller.check_now(now_ms).await.map_err(SyncCheckError::Sync)
+    }
+
+    pub async fn check_now_all(&self) -> Vec<CheckNowEntry> {
+        let accounts = {
+            let conn = self.db.lock().await;
+            AccountRepo::list(&conn).unwrap_or_default()
+        };
+        let accounts: Vec<Account> = accounts
+            .into_iter()
+            .filter(|account| account.status != AccountStatus::ReauthRequired)
+            .collect();
+        let clients: Vec<GmailClient> = accounts.iter().map(|account| self.client_for(account)).collect();
+        let targets: Vec<(&str, &GmailClient)> = accounts
+            .iter()
+            .zip(&clients)
+            .map(|(account, client)| (account.id.as_str(), client))
+            .collect();
+        let mut conn = self.db.lock().await;
+        let now_ms = system_time_ms() as i64;
+        check_now_all(&mut conn, &targets, now_ms).await
+    }
+
+    async fn account(&self, account_id: &str) -> Result<Account, SyncCheckError> {
+        let conn = self.db.lock().await;
+        AccountRepo::get(&conn, account_id)
+            .map_err(SyncCheckError::Store)?
+            .ok_or(SyncCheckError::AccountNotFound)
+    }
+
+    async fn set_status(&self, account_id: &str, status: AccountStatus) {
+        let conn = self.db.lock().await;
+        if let Err(error) = AccountRepo::set_status(&conn, account_id, status) {
+            tracing::warn!(error = %error, "account status update failed");
+        }
+    }
+
+    fn finish(&self, account_id: &str) {
+        self.running.lock().expect("engine running lock").remove(account_id);
+    }
+
+    fn client_for(&self, account: &Account) -> GmailClient {
+        let store = TokenStore::new(
+            account.email.clone(),
+            self.client_id.clone(),
+            self.vault.clone(),
+        )
+        .with_client_secret(self.client_secret.clone());
+        let tokens = Arc::new(tokio::sync::Mutex::new(store));
+        let provider = token_provider({
+            let tokens = tokens.clone();
+            move || {
+                let tokens = tokens.clone();
+                async move {
+                    tokens
+                        .lock()
+                        .await
+                        .access_token()
+                        .await
+                        .map_err(token_error_to_api_error)
+                }
+            }
+        });
+        GmailClient::new(provider)
+    }
+}
+
+fn token_error_to_api_error(error: TokenError) -> ApiError {
+    match error {
+        TokenError::InvalidGrant(error) => error,
+        TokenError::Vault(_) | TokenError::Transport(_) | TokenError::Rejected(_) => {
+            ApiError::new(ApiErrorCode::Network, BTreeMap::new())
+        }
+    }
+}
+
+fn is_invalid_grant(error: &SyncError) -> bool {
+    matches!(
+        error,
+        SyncError::Api(api_error) if api_error.code() == ApiErrorCode::InvalidGrant
+    )
+}
+
+#[derive(Debug)]
+pub enum SyncCheckError {
+    AccountNotFound,
+    Sync(SyncError),
+    Store(runegale_store::StoreError),
+}
+
+impl SyncCheckError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::AccountNotFound => "account_not_found",
+            Self::Sync(_) | Self::Store(_) => "sync",
+        }
+    }
+}
+
+impl std::fmt::Display for SyncCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AccountNotFound => f.write_str("account not found"),
+            Self::Sync(error) => write!(f, "sync check failed: {}", error),
+            Self::Store(error) => write!(f, "local account storage failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncCheckError {}
+
+impl From<runegale_store::StoreError> for SyncCheckError {
+    fn from(error: runegale_store::StoreError) -> Self {
+        tracing::warn!(error = %error, "account store error");
+        Self::Store(error)
     }
 }

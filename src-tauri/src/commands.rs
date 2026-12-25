@@ -1,11 +1,12 @@
 use runegale_domain::Account;
 use runegale_gmail::flow::FlowError;
 use runegale_store::{AccountRepo, StoreError};
+use runegale_sync::PollOutcome;
 use serde::Serialize;
 use serde::ser::SerializeMap;
-use tauri::State;
+use tauri::{AppHandle, State};
 
-use crate::state::AppState;
+use crate::state::{AppState, SyncCheckError};
 
 /// Account shape over IPC; mirrors the domain type and never carries tokens.
 #[derive(Serialize)]
@@ -83,8 +84,12 @@ impl From<StoreError> for AccountError {
 }
 
 #[tauri::command]
-pub async fn account_add_gmail(state: State<'_, AppState>) -> Result<AccountDto, AccountError> {
+pub async fn account_add_gmail(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<AccountDto, AccountError> {
     let account = state.flow().connect().await?;
+    state.engine().start_account(&app, account.clone());
     Ok(AccountDto::from(&account))
 }
 
@@ -97,8 +102,84 @@ pub async fn account_list(state: State<'_, AppState>) -> Result<Vec<AccountDto>,
 #[tauri::command]
 pub async fn account_reconnect(
     state: State<'_, AppState>,
+    app: AppHandle,
     account_id: String,
 ) -> Result<AccountDto, AccountError> {
     let account = state.flow().reconnect(&account_id).await?;
+    // A reauth-required account stops its sync task; reconnect restarts it.
+    state.engine().start_account(&app, account.clone());
     Ok(AccountDto::from(&account))
+}
+
+/// One account's result of an immediate incremental check (#62).
+#[derive(Serialize)]
+pub struct CheckNowDto {
+    pub account_id: String,
+    pub outcome: &'static str,
+}
+
+impl CheckNowDto {
+    fn from_entry(account_id: &str, outcome: &Result<PollOutcome, runegale_sync::SyncError>) -> Self {
+        Self {
+            account_id: account_id.to_owned(),
+            outcome: outcome.as_ref().map_or("error", outcome_str),
+        }
+    }
+}
+
+fn outcome_str(outcome: &PollOutcome) -> &'static str {
+    match outcome {
+        PollOutcome::Applied { .. } => "applied",
+        PollOutcome::UpToDate => "up_to_date",
+        PollOutcome::NotDue { .. } => "not_due",
+        PollOutcome::BackingOff { .. } => "backing_off",
+        PollOutcome::BackedOff { .. } => "backed_off",
+        PollOutcome::NeedsInitialSync => "needs_initial_sync",
+        PollOutcome::ResyncRequested => "resync_requested",
+    }
+}
+
+impl Serialize for SyncCheckError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("code", self.code())?;
+        map.serialize_entry("message", &self.to_string())?;
+        map.end()
+    }
+}
+
+fn sync_runtime() -> tokio::runtime::Runtime {
+    // SyncPoller is not Send (it holds `&mut dyn Rng`), so the check-now
+    // commands run synchronously on tauri's worker pool and drive the
+    // futures on a local runtime.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("sync runtime could not be built")
+}
+
+#[tauri::command]
+pub fn account_check_now(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<CheckNowDto, SyncCheckError> {
+    let outcome = sync_runtime().block_on(state.engine().check_now(&account_id))?;
+    Ok(CheckNowDto {
+        account_id,
+        outcome: outcome_str(&outcome),
+    })
+}
+
+#[tauri::command]
+pub fn check_now_global(
+    state: State<'_, AppState>,
+) -> Result<Vec<CheckNowDto>, SyncCheckError> {
+    let entries = sync_runtime().block_on(state.engine().check_now_all());
+    Ok(entries
+        .iter()
+        .map(|entry| CheckNowDto::from_entry(&entry.account_id, &entry.outcome))
+        .collect())
 }
