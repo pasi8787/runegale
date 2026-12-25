@@ -139,6 +139,61 @@ async fn retry_after_timestamp_absolute_is_converted_with_clock() {
 }
 
 #[tokio::test]
+async fn seconds_hint_takes_precedence_over_timestamp_hint() {
+    let sleeper = FakeSleeper::default();
+    let mut rng = FixedRng(u64::MAX);
+    let result: Result<&str, ApiError> = with_quota_retry_env(
+        &policy(2),
+        &FakeClock(NOW_MS),
+        &sleeper,
+        &mut rng,
+        || async {
+            Err(quota_error(&[
+                ("retry_after_secs", "5"),
+                ("retry_after_at_ms", &(NOW_MS + 3_600_000).to_string()),
+            ]))
+        },
+    )
+    .await;
+
+    assert_eq!(
+        result.expect_err("attempt cap must surface the error").code(),
+        ApiErrorCode::Quota
+    );
+    assert_eq!(
+        *sleeper.sleeps.lock().unwrap(),
+        vec![Duration::from_secs(5)],
+        "seconds hint must win over the absolute timestamp"
+    );
+}
+
+#[tokio::test]
+async fn timestamp_hint_is_capped_like_seconds_hint() {
+    let sleeper = FakeSleeper::default();
+    let mut rng = FixedRng(u64::MAX);
+    let result: Result<&str, ApiError> = with_quota_retry_env(
+        &policy(2),
+        &FakeClock(NOW_MS),
+        &sleeper,
+        &mut rng,
+        || async {
+            Err(quota_error(&[("retry_after_at_ms", &(NOW_MS + 3_600_000).to_string())]))
+        },
+    )
+    .await;
+
+    assert_eq!(
+        result.expect_err("attempt cap must surface the error").code(),
+        ApiErrorCode::Quota
+    );
+    assert_eq!(
+        *sleeper.sleeps.lock().unwrap(),
+        vec![Duration::from_secs(60)],
+        "absolute timestamp hints must respect the cap too"
+    );
+}
+
+#[tokio::test]
 async fn absent_hint_uses_growing_jittered_backoff() {
     let sleeper = FakeSleeper::default();
     let mut rng = FixedRng(u64::MAX);

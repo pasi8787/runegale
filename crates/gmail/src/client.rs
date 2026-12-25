@@ -266,17 +266,29 @@ fn retry_after_timestamp_ms(body: &str) -> Option<i64> {
 }
 
 fn parse_utc_timestamp_ms(input: &str) -> Option<i64> {
-    let (date, rest) = input.split_once(|c: char| !(c.is_ascii_digit() || c == '-'))?;
+    let date_end = input
+        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .unwrap_or(input.len());
+    let (date, rest) = input.split_at(date_end);
     let mut parts = date.split('-');
     let year: i64 = parts.next()?.parse().ok()?;
     let month: u32 = parts.next()?.parse().ok()?;
     let day: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+    {
         return None;
     }
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix(['T', 't', ' ']).unwrap_or(rest);
-    let (time, _rest) = rest.split_once(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.'))?;
+    let (time, needs_z) = rest
+        .strip_prefix(['T', 't'])
+        .map(|rest| (rest, true))
+        .or_else(|| rest.strip_prefix(' ').map(|rest| (rest, false)))?;
+    let time_end = time
+        .find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.'))
+        .unwrap_or(time.len());
+    let (time, rest) = time.split_at(time_end);
     let mut parts = time.split(':');
     let hour: u32 = parts.next()?.parse().ok()?;
     let minute: u32 = parts.next()?.parse().ok()?;
@@ -297,13 +309,39 @@ fn parse_utc_timestamp_ms(input: &str) -> Option<i64> {
         if !digit.is_ascii_digit() {
             return None;
         }
-        frac_ms = frac_ms * 10 + i64::from(digit.to_digit(10)?);
+        frac_ms = frac_ms
+            .checked_mul(10)?
+            .checked_add(i64::from(digit.to_digit(10)?))?;
+    }
+    // Only explicit UTC markers are trusted: `Z` for the RFC3339 form, the
+    // literal `UTC` for the space form. An offset suffix (+08:00, UTC-5, ...)
+    // or a bare timestamp means the instant is unknown, so drop the hint.
+    let rest = if needs_z {
+        rest.strip_prefix(['Z', 'z'])?
+    } else {
+        rest.trim_start().strip_prefix("UTC")?
+    };
+    if rest.starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-') {
+        return None;
     }
     let days = days_from_civil(year, month, day)?;
-    let epoch_s = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))?;
-    Some(epoch_s * 1_000 + frac_ms * scale_frac(frac))
+    let time_s = i64::from(hour)
+        .checked_mul(3_600)?
+        .checked_add(i64::from(minute).checked_mul(60)?)?
+        .checked_add(i64::from(second))?;
+    let epoch_s = days.checked_mul(86_400)?.checked_add(time_s)?;
+    epoch_s
+        .checked_mul(1_000)?
+        .checked_add(frac_ms.checked_mul(scale_frac(frac))?)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
 }
 
 fn scale_frac(frac: &str) -> i64 {
@@ -322,8 +360,14 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
+    let day_of_era = year_of_era
+        .checked_mul(365)?
+        .checked_add(year_of_era / 4)?
+        .checked_sub(year_of_era / 100)?
+        .checked_add(day_of_year)?;
+    era.checked_mul(146_097)?
+        .checked_add(day_of_era)?
+        .checked_sub(719_468)
 }
 
 fn error_message(body: &str) -> Option<String> {
@@ -342,4 +386,78 @@ fn error_message(body: &str) -> Option<String> {
         .error?
         .message
         .map(|message| redact::scrub_query_secrets(&message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_utc_timestamp_ms;
+
+    #[test]
+    fn parses_rfc3339_utc_timestamp() {
+        assert_eq!(
+            parse_utc_timestamp_ms("2026-12-26T12:00:00Z"),
+            Some(1_798_286_400_000)
+        );
+        assert_eq!(
+            parse_utc_timestamp_ms("2026-12-26T12:00:00.5Z"),
+            Some(1_798_286_400_500)
+        );
+    }
+
+    #[test]
+    fn parses_space_form_utc_timestamp() {
+        assert_eq!(
+            parse_utc_timestamp_ms("2026-12-26 12:00:00.5 UTC"),
+            Some(1_798_286_400_500)
+        );
+    }
+
+    #[test]
+    fn lowercase_t_and_z_forms_parse() {
+        assert_eq!(
+            parse_utc_timestamp_ms("2026-12-26t12:00:00z"),
+            Some(1_798_286_400_000)
+        );
+    }
+
+    #[test]
+    fn offsets_are_rejected() {
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26T12:00:00+08:00"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26T12:00:00-05:00"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26 12:00:00 UTC+01:00"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26 12:00:00 UTC-5"), None);
+    }
+
+    #[test]
+    fn missing_utc_markers_are_rejected() {
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26T12:00:00"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26 12:00:00"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-2612:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26 12:00:00 GMT"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-12-26T12:00:00+0000"), None);
+    }
+
+    #[test]
+    fn invalid_dates_are_rejected() {
+        assert_eq!(parse_utc_timestamp_ms("2026-02-31T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-00-10T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp_ms("2026-01-00T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn leap_days_follow_the_calendar() {
+        assert!(parse_utc_timestamp_ms("2028-02-29T00:00:00Z").is_some());
+        assert_eq!(parse_utc_timestamp_ms("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp_ms("1900-02-29T00:00:00Z"), None);
+        assert!(parse_utc_timestamp_ms("2000-02-29T00:00:00Z").is_some());
+    }
+
+    #[test]
+    fn nine_digit_years_return_none_instead_of_overflowing() {
+        assert_eq!(parse_utc_timestamp_ms("999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_utc_timestamp_ms("999999999-12-31 23:59:59 UTC"), None);
+    }
 }
