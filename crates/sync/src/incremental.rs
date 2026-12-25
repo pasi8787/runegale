@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rusqlite::{params, Connection};
@@ -295,24 +296,17 @@ fn apply_record(
     account_id: &str,
     record: &PreparedRecord,
 ) -> Result<(), SyncError> {
+    let mut messages_by_thread: HashMap<&str, Vec<&Message>> = HashMap::new();
     for message in &record.messages {
-        let thread_row_id = format!("{account_id}:{}", message.thread_id);
-        let thread_cached: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM threads WHERE id = ?1",
-            params![thread_row_id],
-            |row| row.get(0),
-        )?;
-        if !thread_cached {
-            // History can reference threads this account never listed; a
-            // synthetic record keeps the messages FK valid until a full sync
-            // replaces the metadata.
-            let synthetic = Thread {
-                id: message.thread_id.clone(),
-                history_id: None,
-                messages: vec![message.clone()],
-            };
-            ThreadRepo::upsert(conn, &thread_record(account_id, &synthetic))?;
-        }
+        messages_by_thread
+            .entry(message.thread_id.as_str())
+            .or_default()
+            .push(message);
+    }
+    for (provider_thread_id, messages) in &messages_by_thread {
+        refresh_thread(conn, account_id, provider_thread_id, messages)?;
+    }
+    for message in &record.messages {
         match store_message(conn, account_id, &message.thread_id, message)? {
             MessageStoreOutcome::Stored => {}
             MessageStoreOutcome::SkippedMalformed => {
@@ -349,6 +343,38 @@ fn apply_record(
     for deleted in &record.messages_deleted {
         delete_message(conn, account_id, &deleted.message_id)?;
     }
+    Ok(())
+}
+
+fn refresh_thread(
+    conn: &Connection,
+    account_id: &str,
+    provider_thread_id: &str,
+    messages: &[&Message],
+) -> Result<(), SyncError> {
+    // History can reference threads this account never listed; inserting a
+    // synthetic record keeps the messages FK valid until a full sync replaces
+    // the metadata, while an existing thread gets its stale subject/snippet/
+    // latest_date_ms refreshed so the newest-first list reorders.
+    let thread = Thread {
+        id: (*provider_thread_id).to_owned(),
+        history_id: None,
+        messages: messages.iter().map(|message| (*message).clone()).collect(),
+    };
+    let mut record = thread_record(account_id, &thread);
+    let current_latest: Option<i64> = conn
+        .query_row(
+            "SELECT latest_date_ms FROM threads WHERE id = ?1",
+            params![record.id],
+            |row| row.get(0),
+        )
+        .ok();
+    // The store upsert overwrites unconditionally and a batch may carry a
+    // message older than the thread's newest one.
+    if let Some(current_latest) = current_latest {
+        record.latest_date_ms = record.latest_date_ms.max(current_latest);
+    }
+    ThreadRepo::upsert(conn, &record)?;
     Ok(())
 }
 

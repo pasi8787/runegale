@@ -239,6 +239,25 @@ fn text_part(headers: Vec<MessageHeader>, mime: &str, text: &str) -> MessagePart
     }
 }
 
+fn dated_msg(
+    id: &str,
+    thread_id: &str,
+    subject: &str,
+    snippet: &str,
+    date_ms: &str,
+    text: &str,
+) -> Message {
+    Message {
+        id: (*id).to_owned(),
+        thread_id: (*thread_id).to_owned(),
+        snippet: Some((*snippet).to_owned()),
+        history_id: None,
+        label_ids: vec![],
+        internal_date: Some((*date_ms).to_owned()),
+        payload: Some(text_part(vec![header("Subject", subject)], "text/plain", text)),
+    }
+}
+
 fn inline_msg(id: &str, thread_id: &str, text: &str) -> Message {
     Message {
         id: (*id).to_owned(),
@@ -355,15 +374,11 @@ fn count_labels(conn: &Connection) -> i64 {
     .expect("count labels")
 }
 
+// Intentionally unqualified (resync.rs pattern): joining through messages
+// would hide orphaned child rows.
 fn count_parts(conn: &Connection) -> i64 {
-    conn.query_row(
-        "SELECT COUNT(*) FROM message_parts mp
-         JOIN messages m ON mp.message_id = m.id
-         WHERE m.account_id = ?1",
-        params![ACCOUNT_ID],
-        |row| row.get(0),
-    )
-    .expect("count parts")
+    conn.query_row("SELECT COUNT(*) FROM message_parts", [], |row| row.get(0))
+        .expect("count parts")
 }
 
 fn message_unread(conn: &Connection, provider_message_id: &str) -> i64 {
@@ -382,6 +397,16 @@ fn thread_unread_count(conn: &Connection, provider_thread_id: &str) -> i64 {
         |row| row.get(0),
     )
     .expect("thread row exists")
+}
+
+fn thread_metadata(conn: &Connection, provider_thread_id: &str) -> (String, String, i64) {
+    conn.query_row(
+        "SELECT subject, snippet, latest_date_ms FROM threads \
+         WHERE account_id = ?1 AND provider_thread_id = ?2",
+        params![ACCOUNT_ID, provider_thread_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .expect("thread row")
 }
 
 fn account_status(conn: &Connection) -> AccountStatus {
@@ -538,17 +563,63 @@ async fn deleted_message_removed_from_cache() {
         0,
         "deleting the unread message recomputes the thread badge"
     );
+    // Unqualified (resync.rs pattern): a join through messages would hide
+    // orphaned message_labels rows; the only label row in this db belongs
+    // to m1, so the table must be empty.
     assert_eq!(
         db.conn
-            .query_row(
-                "SELECT COUNT(*) FROM message_labels ml
-                 JOIN messages m ON m.id = ml.message_id
-                 WHERE m.account_id = ?1 AND m.provider_message_id = 'm1'",
-                params![ACCOUNT_ID],
-                |row| row.get::<_, i64>(0),
-            )
+            .query_row("SELECT COUNT(*) FROM message_labels", [], |row| row.get::<_, i64>(0))
             .expect("labels gone"),
         0
+    );
+}
+
+#[tokio::test]
+async fn existing_thread_metadata_refreshed_on_messages_added() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 1).with_thread(thread_with(
+        "t1",
+        vec![dated_msg("m1", "t1", "First", "first snippet", "1700000000000", "one")],
+    ));
+    seed_initial(&mut db, &fake).await;
+    assert_eq!(
+        thread_metadata(&db.conn, "t1"),
+        ("First".to_owned(), "first snippet".to_owned(), 1_700_000_000_000)
+    );
+
+    let mut batch = history_record("h2");
+    batch.messages_added.push(added(dated_msg(
+        "m2",
+        "t1",
+        "Second",
+        "second snippet",
+        "1700000009000",
+        "two",
+    )));
+    fake.queue_history(page(vec![batch], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+    assert_eq!(
+        thread_metadata(&db.conn, "t1"),
+        ("Second".to_owned(), "second snippet".to_owned(), 1_700_000_009_000),
+        "added messages must refresh thread subject/snippet/latest_date_ms"
+    );
+
+    // A batch carrying an older message must not regress latest_date_ms.
+    let mut stale_batch = history_record("h3");
+    stale_batch
+        .messages_added
+        .push(added(dated_msg("m3", "t1", "Old", "old snippet", "1699999999000", "old")));
+    fake.queue_history(page(vec![stale_batch], "h3"));
+
+    let outcome = tick(&fake, &mut db, NOW + 60_000).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+    assert_eq!(
+        thread_metadata(&db.conn, "t1").2,
+        1_700_000_009_000,
+        "an older message must not regress the thread date"
     );
 }
 
