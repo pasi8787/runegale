@@ -29,6 +29,13 @@ Content a **Message** references over the network (typically images). Blocked by
 **Attachment**:
 A file carried by a **Message**. Fetched on demand; attachment contents are never indexed for search in v1.
 
+**Metadata**:
+The envelope-level description of a **Message** — sender, recipient, subject, date, snippet, and **Labels** — sufficient to list, sort, and route a **Message** without its **Body**.
+_Avoid_: header (provider-specific), summary
+
+**Body**:
+The full content of a **Message**, as distinct from its **Metadata**. Fetched on demand and cached locally; a **Message** costs at most one network fetch for its **Body** per lifetime.
+
 ### Organization
 
 **Label**:
