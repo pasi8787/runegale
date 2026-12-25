@@ -233,6 +233,23 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             .await?;
         }
 
+        // Accounts that completed before the completion flag existed carry
+        // stage 'done' with a flag-less cursor; without this heal no writer
+        // is left to ever set the flag, so the incremental gate would block
+        // polling forever (#78 review).
+        if stage == Stage::Done && !cursor.completed {
+            let tx = self.conn.transaction()?;
+            cursor.completed = true;
+            SyncStateRepo::save_cursor(
+                &tx,
+                account_id,
+                history_id.as_deref(),
+                Some(&serde_json::to_string(&cursor)?),
+                &state.progress_json,
+            )?;
+            tx.commit()?;
+        }
+
         let threads_indexed: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM threads WHERE account_id = ?1",
             params![account_id],

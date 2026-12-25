@@ -205,7 +205,11 @@ impl SyncEngine {
         let mut initial_outcome =
             self.initial_sync_with_status(&api, &account_id, &sink, &status).await;
         // A failed initial sync must never reach the poll loop: the mailbox is
-        // incomplete and every tick would report UpToDate (#78).
+        // incomplete and every tick would report UpToDate (#78). Retry is
+        // deliberately unbounded: the worker's lifetime is the account's
+        // lifetime, InvalidGrant exits via the branch below, and the poll loop
+        // retries forever on the same terms — the capped 5 m cadence bounds
+        // API load, not the attempt count.
         let mut attempt = 0u32;
         while initial_outcome == InitialOutcome::Failed {
             attempt = attempt.saturating_add(1);
@@ -442,5 +446,21 @@ impl From<runegale_store::StoreError> for SyncCheckError {
     fn from(error: runegale_store::StoreError) -> Self {
         tracing::warn!(error = %error, "account store error");
         Self::Store(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_retry_delay_doubles_and_caps() {
+        assert_eq!(initial_retry_delay(1), Duration::from_secs(30));
+        assert_eq!(initial_retry_delay(2), Duration::from_secs(60));
+        assert_eq!(initial_retry_delay(3), Duration::from_secs(120));
+        assert_eq!(initial_retry_delay(4), Duration::from_secs(240));
+        assert_eq!(initial_retry_delay(5), Duration::from_secs(300));
+        assert_eq!(initial_retry_delay(6), Duration::from_secs(300));
+        assert_eq!(initial_retry_delay(u32::MAX), Duration::from_secs(300));
     }
 }

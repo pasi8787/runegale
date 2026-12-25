@@ -1069,11 +1069,21 @@ async fn incremental_polling_is_blocked_while_initial_sync_is_incomplete() {
         PollOutcome::NeedsInitialSync,
         "an incomplete initial sync must never fall through to incremental polling"
     );
+
+    // A refused tick must leave nothing behind that unblocks the next one.
+    let outcome = {
+        let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
+        poller.tick(NOW).await
+    };
+    assert_eq!(
+        outcome.expect("second tick must not error"),
+        PollOutcome::NeedsInitialSync
+    );
     assert_eq!(fake.history_call_count(), 0, "a refused poll must not call history.list");
-    assert_ne!(
+    assert_eq!(
         account_status(&db.conn),
-        AccountStatus::UpToDate,
-        "an incomplete mailbox must not report UpToDate"
+        AccountStatus::Connected,
+        "a refused poll must not advance the account status"
     );
 }
 
@@ -1116,6 +1126,93 @@ async fn legacy_cursor_without_completion_flag_blocks_incremental_polling() {
         outcome.expect("poll must not error"),
         PollOutcome::NeedsInitialSync,
         "a cursor written before the completion flag existed must count as incomplete"
+    );
+    assert_eq!(fake.history_call_count(), 0);
+}
+
+#[tokio::test]
+async fn pre_upgrade_completed_account_heals_missing_completion_flag() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2, progress_json = ?3 WHERE account_id = ?4",
+            params![
+                "history-42",
+                r#"{"messages_fetched":3}"#,
+                r#"{"phase":"initial","stage":"done"}"#,
+                ACCOUNT_ID,
+            ],
+        )
+        .expect("seed pre-upgrade state");
+
+    let sink = NullSink;
+    let fake = FakeGmailApi::new().with_profile("history-42", 0);
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
+        sync.run().await.expect("resume must succeed")
+    };
+    assert_eq!(report.history_id.as_deref(), Some("history-42"));
+    assert_eq!(
+        fake.list_call_count() + fake.get_call_log().len(),
+        0,
+        "healing must not re-run any phase"
+    );
+    let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
+    assert!(cursor.completed, "the first run must persist the completion flag");
+
+    let outcome = {
+        let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
+        poller.tick(NOW).await
+    };
+    assert_eq!(outcome.expect("tick must succeed"), PollOutcome::UpToDate);
+    assert_eq!(fake.history_call_count(), 1, "polling must proceed once the flag is healed");
+}
+
+#[tokio::test]
+async fn null_initial_cursor_blocks_incremental_polling() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = NULL WHERE account_id = ?2",
+            params!["history-42", ACCOUNT_ID],
+        )
+        .expect("write null cursor");
+
+    let fake = FakeGmailApi::new().with_profile("history-42", 0);
+    let outcome = {
+        let mut sync = IncrementalSync::new(&fake, &mut db.conn, ACCOUNT_ID);
+        sync.run(NOW, false).await
+    };
+    assert_eq!(
+        outcome.expect("poll must not error"),
+        PollOutcome::NeedsInitialSync,
+        "a missing initial cursor must count as an incomplete initial sync"
+    );
+    assert_eq!(fake.history_call_count(), 0);
+}
+
+#[tokio::test]
+async fn malformed_initial_cursor_blocks_incremental_polling() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2 WHERE account_id = ?3",
+            params!["history-42", "{not valid json", ACCOUNT_ID],
+        )
+        .expect("write malformed cursor");
+
+    let fake = FakeGmailApi::new().with_profile("history-42", 0);
+    let outcome = {
+        let mut sync = IncrementalSync::new(&fake, &mut db.conn, ACCOUNT_ID);
+        sync.run(NOW, false).await
+    };
+    assert_eq!(
+        outcome.expect("poll must not error"),
+        PollOutcome::NeedsInitialSync,
+        "an unparseable initial cursor must count as an incomplete initial sync"
     );
     assert_eq!(fake.history_call_count(), 0);
 }
