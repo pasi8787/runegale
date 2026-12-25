@@ -188,6 +188,61 @@ fn scrub_query_secrets_scrubs_bare_query_string() {
 }
 
 #[test]
+fn scrub_query_secrets_scrubs_sensitive_pairs_in_prose() {
+    let token = runtime_secret("prose-token");
+    let message = format!("Token revoked: access_token={token} expired");
+    let scrubbed = scrub_query_secrets(&message);
+    assert!(
+        !scrubbed.contains(&token),
+        "secret leaked from prose into {scrubbed}"
+    );
+    assert!(
+        scrubbed.contains("access_token=[REDACTED]"),
+        "pair key survives so the leak is attributable: {scrubbed}"
+    );
+    assert!(
+        scrubbed.contains("Token revoked:") && scrubbed.contains("expired"),
+        "surrounding prose survives: {scrubbed}"
+    );
+}
+
+#[test]
+fn scrub_query_secrets_scrubs_sensitive_pair_before_url_query() {
+    let token = runtime_secret("pre-query-token");
+    let message = format!(
+        "token refresh failed: access_token={token}; retrying {url}",
+        url = "https://oauth2.googleapis.com/token?client_id=test"
+    );
+    let scrubbed = scrub_query_secrets(&message);
+    assert!(
+        !scrubbed.contains(&token),
+        "secret before the url query leaked into {scrubbed}"
+    );
+    assert!(
+        scrubbed.contains("access_token=[REDACTED]"),
+        "prose pair is scrubbed: {scrubbed}"
+    );
+    assert!(
+        scrubbed.contains("client_id=test"),
+        "non-sensitive query value survives: {scrubbed}"
+    );
+}
+
+#[test]
+fn scrub_query_secrets_is_idempotent() {
+    let token = runtime_secret("idem-token");
+    let once = scrub_query_secrets(&format!("revoked: access_token={token} now"));
+    let twice = scrub_query_secrets(&once);
+    assert_eq!(once, twice, "scrubbing must not stack redactions: {twice}");
+}
+
+#[test]
+fn scrub_query_secrets_leaves_non_sensitive_prose_unchanged() {
+    let message = "Token revoked: the grant expired, please reconnect. detail=invalid_grant reason=expired";
+    assert_eq!(scrub_query_secrets(message), message);
+}
+
+#[test]
 fn scrub_query_secrets_scrubs_fragment_params() {
     let token = runtime_secret("fragment-token");
     let url = format!("https://example.com/cb?state=x#access_token={token}");

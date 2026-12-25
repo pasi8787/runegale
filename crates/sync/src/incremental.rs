@@ -262,9 +262,10 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
         error: ApiError,
         now_ms: i64,
     ) -> Result<FetchOutcome, SyncError> {
-        // InvalidGrant must reach state.rs unchanged so the account flips to
-        // ReauthRequired and the worker exits; backing off or escalating it
-        // would trap the account in the poll loop (#79 review).
+        // InvalidGrant is returned as Err(SyncError::Api) rather than backed
+        // off or escalated: SyncPoller::tick relays it unchanged to the
+        // account worker, where src-tauri/src/state.rs maps it to
+        // ReauthRequired and exits the poll loop (#79 review).
         if error.code() == ApiErrorCode::InvalidGrant {
             return Err(SyncError::Api(error));
         }
@@ -499,4 +500,44 @@ fn ensure_label(conn: &Connection, account_id: &str, provider_label_id: &str) ->
 
 fn label_row_id(account_id: &str, provider_label_id: &str) -> String {
     format!("{account_id}:{provider_label_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use runegale_domain::{Account, AccountStatus, Provider};
+    use runegale_store::{AccountRepo, SyncStateRepo, open_db};
+
+    use super::load_progress;
+
+    #[test]
+    fn legacy_progress_json_loads_with_defaults() {
+        // Rows written before persistent_attempts existed carry only this
+        // shape; they must deserialize instead of silently resetting to zero.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = open_db(&dir.path().join("sync.sqlite3")).expect("open db");
+        AccountRepo::upsert(
+            &conn,
+            &Account {
+                id: "acct-1".to_owned(),
+                provider: Provider::Gmail,
+                email: "user@example.com".to_owned(),
+                display_name: "Test User".to_owned(),
+                status: AccountStatus::Connected,
+            },
+        )
+        .expect("seed account");
+        SyncStateRepo::ensure(&conn, "acct-1").expect("ensure sync state");
+        SyncStateRepo::save_cursor(
+            &conn,
+            "acct-1",
+            None,
+            None,
+            r#"{"phase":"incremental","attempts":2}"#,
+        )
+        .expect("seed legacy progress");
+
+        let progress = load_progress(&conn, "acct-1").expect("load progress");
+        assert_eq!(progress.attempts, 2);
+        assert_eq!(progress.persistent_attempts, 0);
+    }
 }

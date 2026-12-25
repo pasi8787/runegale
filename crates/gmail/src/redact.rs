@@ -36,48 +36,58 @@ pub fn redact_header(name: &str, value: &str) -> String {
     }
 }
 
-/// Replaces secret-looking query parameters (`code`, `access_token`, …) in
-/// string values with [`REDACTED`], so secrets embedded under non-sensitive
-/// field names (e.g. `url="https://…/callback?code=…"`) do not reach logs.
+/// Replaces secret-looking key=value pairs (`code`, `access_token`, …) with
+/// [`REDACTED`] wherever they appear in a string value, so secrets embedded
+/// under non-sensitive field names (e.g. `url="https://…/callback?code=…"`)
+/// or in free-text error descriptions ("Token revoked: access_token=…
+/// expired") do not reach logs.
 ///
-/// Handles both `…?query` URLs and bare query strings (no `?`, no
-/// whitespace). Fragment text is scrubbed like the query, so
-/// `…?state=x#access_token=SECRET` does not leak either.
+/// Pairs are recognised in query strings, fragments, and prose alike;
+/// surrounding text and delimiters are preserved, pairs with non-sensitive
+/// keys survive, and scrubbing is idempotent.
 pub fn scrub_query_secrets(value: &str) -> String {
     if !value.contains('=') {
         return value.to_owned();
     }
-    match value.find('?') {
-        Some(query_start) => {
-            let (head, query) = value.split_at(query_start);
-            format!("{head}{}", scrub_query_string(&query[1..]))
+    let mut scrubbed = String::with_capacity(value.len());
+    let mut copied = 0;
+    let mut search_from = 0;
+    while let Some(found) = value[search_from..].find('=') {
+        let equals = search_from + found;
+        search_from = equals + 1;
+        let key_start = value[..equals]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_key_char(*c))
+            .last()
+            .map_or(equals, |(index, _)| index);
+        if !is_sensitive_key(&value[key_start..equals]) {
+            continue;
         }
-        None if !value.chars().any(char::is_whitespace) => scrub_query_string(value),
-        _ => value.to_owned(),
+        let value_end = value[search_from..]
+            .char_indices()
+            .find(|(_, c)| is_value_terminator(*c))
+            .map_or(value.len(), |(offset, _)| search_from + offset);
+        scrubbed.push_str(&value[copied..equals]);
+        scrubbed.push('=');
+        scrubbed.push_str(REDACTED);
+        copied = value_end;
     }
+    scrubbed.push_str(&value[copied..]);
+    scrubbed
 }
 
-fn scrub_query_string(query: &str) -> String {
-    let (query, fragment) = match query.split_once('#') {
-        Some((query, fragment)) => (query, Some(fragment)),
-        None => (query, None),
-    };
-    let scrubbed = scrub_params(query);
-    match fragment {
-        Some(fragment) => format!("{scrubbed}#{}", scrub_params(fragment)),
-        None => scrubbed,
-    }
+/// Characters a key may contain. Delimiters like `?`, `&`, `#`, whitespace,
+/// and quotes end the key, so `…cb?code=x` yields the key `code` rather
+/// than the whole URL prefix.
+fn is_key_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '%' | '~')
 }
 
-fn scrub_params(params: &str) -> String {
-    params
-        .split('&')
-        .map(|param| match param.split_once('=') {
-            Some((key, _)) if is_sensitive_key(key) => format!("{key}={REDACTED}"),
-            _ => param.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+/// Characters that end a value. `[` and `]` are deliberately absent so the
+/// `[REDACTED]` marker itself re-scrubs to itself (idempotence).
+fn is_value_terminator(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '&' | '#' | '?' | '"' | '\'' | ',' | ';' | '(' | ')')
 }
 
 fn needs_scrubbing(value: &str) -> bool {
