@@ -133,7 +133,7 @@ struct DecodedPart {
 
 struct MalformedMessage;
 
-enum MessageStoreOutcome {
+pub(crate) enum MessageStoreOutcome {
     Stored,
     SkippedMalformed,
 }
@@ -486,7 +486,7 @@ async fn run_phase_c<A: GmailApi>(
     Ok(())
 }
 
-fn thread_record(account_id: &str, thread: &Thread) -> ThreadRecord {
+pub(crate) fn thread_record(account_id: &str, thread: &Thread) -> ThreadRecord {
     ThreadRecord {
         id: format!("{account_id}:{}", thread.id),
         account_id: account_id.to_string(),
@@ -536,7 +536,7 @@ fn ordered_thread_ids(conn: &Connection, account_id: &str) -> Result<Vec<String>
     Ok(rows)
 }
 
-fn store_message(
+pub(crate) fn store_message(
     conn: &Connection,
     account_id: &str,
     provider_thread_id: &str,

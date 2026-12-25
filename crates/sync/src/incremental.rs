@@ -1,0 +1,411 @@
+use std::time::Duration;
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+use runegale_domain::{AccountStatus, ApiError, ApiErrorCode};
+use runegale_gmail::api::{
+    GmailApi, HistoryLabelDelta, HistoryMessageDeleted, HistoryPage, HistoryRecord, Message,
+    MessageFormat, Thread,
+};
+use runegale_gmail::backoff::{self, Rng};
+use runegale_store::{
+    AccountRepo, LabelRecord, LabelRepo, MessageLabelRepo, SyncStateRepo, ThreadRepo,
+    delete_and_resync,
+};
+
+use crate::initial::{MessageStoreOutcome, SyncError, store_message, thread_record};
+
+pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
+pub const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    Applied { history_id: String, records_applied: u64 },
+    UpToDate,
+    NotDue { next_poll_at_ms: i64 },
+    BackingOff { until_ms: i64 },
+    BackedOff { backoff_until_ms: i64, delay_ms: u64 },
+    NeedsInitialSync,
+    ResyncRequested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncHealth {
+    UpToDate,
+    SyncingSlowly,
+}
+
+impl SyncHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UpToDate => "up-to-date",
+            Self::SyncingSlowly => "syncing-slowly",
+        }
+    }
+}
+
+pub fn sync_health(backoff_until_ms: Option<i64>, now_ms: i64) -> SyncHealth {
+    match backoff_until_ms {
+        Some(until) if until > now_ms => SyncHealth::SyncingSlowly,
+        _ => SyncHealth::UpToDate,
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct IncrementalProgress {
+    phase: &'static str,
+    attempts: u32,
+}
+
+fn incremental_progress_json(attempts: u32) -> String {
+    serde_json::to_string(&IncrementalProgress { phase: "incremental", attempts })
+        .expect("progress json is always serializable")
+}
+
+fn load_attempts(conn: &Connection, account_id: &str) -> Result<u32, SyncError> {
+    let state = SyncStateRepo::ensure(conn, account_id)?;
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        attempts: u32,
+    }
+    Ok(serde_json::from_str::<Stored>(&state.progress_json)
+        .map(|s| s.attempts)
+        .unwrap_or(0))
+}
+
+struct PreparedRecord {
+    messages: Vec<Message>,
+    labels_added: Vec<HistoryLabelDelta>,
+    labels_removed: Vec<HistoryLabelDelta>,
+    messages_deleted: Vec<HistoryMessageDeleted>,
+}
+
+enum FetchOutcome {
+    Pages(Vec<PreparedRecord>, String),
+    Resync,
+    BackedOff { backoff_until_ms: i64, delay_ms: u64 },
+}
+
+pub struct IncrementalSync<'a, A: GmailApi> {
+    api: &'a A,
+    conn: &'a mut Connection,
+    account_id: &'a str,
+    base_delay: Duration,
+    max_delay: Duration,
+    rng: Option<&'a mut dyn Rng>,
+}
+
+impl<'a, A: GmailApi> IncrementalSync<'a, A> {
+    pub fn new(api: &'a A, conn: &'a mut Connection, account_id: &'a str) -> Self {
+        Self {
+            api,
+            conn,
+            account_id,
+            base_delay: DEFAULT_BACKOFF_BASE,
+            max_delay: DEFAULT_BACKOFF_MAX,
+            rng: None,
+        }
+    }
+
+    pub fn with_backoff(mut self, base: Duration, max: Duration) -> Self {
+        self.base_delay = base;
+        self.max_delay = max;
+        self
+    }
+
+    pub fn with_rng(mut self, rng: &'a mut dyn Rng) -> Self {
+        self.rng = Some(rng);
+        self
+    }
+
+    /// One poll: fetch the next history batch from `state.history_id` and
+    /// commit it together with the new cursor in a single transaction, so a
+    /// crash replays at most the last batch.
+    pub async fn run(
+        &mut self,
+        now_ms: i64,
+        bypass_backoff: bool,
+    ) -> Result<PollOutcome, SyncError> {
+        let state = SyncStateRepo::ensure(self.conn, self.account_id)?;
+        if !bypass_backoff {
+            if let Some(until) = state.backoff_until_ms {
+                if until > now_ms {
+                    return Ok(PollOutcome::BackingOff { until_ms: until });
+                }
+            }
+        }
+        let Some(start_history_id) = state.history_id.clone() else {
+            return Ok(PollOutcome::NeedsInitialSync);
+        };
+
+        let (records, new_history_id) =
+            match self.fetch_history(&start_history_id, now_ms).await? {
+                FetchOutcome::Pages(records, new_history_id) => (records, new_history_id),
+                FetchOutcome::Resync => return Ok(PollOutcome::ResyncRequested),
+                FetchOutcome::BackedOff { backoff_until_ms, delay_ms } => {
+                    return Ok(PollOutcome::BackedOff { backoff_until_ms, delay_ms });
+                }
+            };
+
+        let records_applied = records.len() as u64;
+        let tx = self.conn.transaction()?;
+        for record in &records {
+            apply_record(&tx, self.account_id, record)?;
+        }
+        SyncStateRepo::save_cursor(
+            &tx,
+            self.account_id,
+            Some(&new_history_id),
+            state.initial_cursor_json.as_deref(),
+            &incremental_progress_json(0),
+        )?;
+        SyncStateRepo::set_backoff_until(&tx, self.account_id, None)?;
+        tx.commit()?;
+        AccountRepo::set_status(self.conn, self.account_id, AccountStatus::UpToDate)?;
+
+        tracing::info!(
+            account_id = self.account_id,
+            records_applied,
+            history_id = %new_history_id,
+            "incremental history batch committed"
+        );
+
+        if records.is_empty() {
+            Ok(PollOutcome::UpToDate)
+        } else {
+            Ok(PollOutcome::Applied {
+                history_id: new_history_id,
+                records_applied,
+            })
+        }
+    }
+
+    async fn fetch_history(
+        &mut self,
+        start: &str,
+        now_ms: i64,
+    ) -> Result<FetchOutcome, SyncError> {
+        let mut records: Vec<HistoryRecord> = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut new_history_id: Option<String> = None;
+        loop {
+            let page: HistoryPage = match self
+                .api
+                .list_history(start, page_token.as_deref())
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => return self.handle_api_error(error, now_ms),
+            };
+            records.extend(page.history);
+            if let Some(history_id) = page.history_id {
+                new_history_id = Some(history_id);
+            }
+            page_token = page.next_page_token;
+            if page_token.is_none() {
+                break;
+            }
+        }
+        let last_record_id = records.last().map(|record| record.id.clone());
+        let new_history_id =
+            new_history_id.or(last_record_id).unwrap_or_else(|| start.to_owned());
+
+        let mut prepared = Vec::with_capacity(records.len());
+        for record in records {
+            let mut messages = Vec::with_capacity(record.messages_added.len());
+            for added in &record.messages_added {
+                let full = match &added.message.payload {
+                    Some(_) => added.message.clone(),
+                    None => match self
+                        .api
+                        .get_message(&added.message.id, MessageFormat::Full)
+                        .await
+                    {
+                        Ok(message) => message,
+                        Err(error) => return self.handle_api_error(error, now_ms),
+                    },
+                };
+                messages.push(full);
+            }
+            prepared.push(PreparedRecord {
+                messages,
+                labels_added: record.labels_added,
+                labels_removed: record.labels_removed,
+                messages_deleted: record.messages_deleted,
+            });
+        }
+        Ok(FetchOutcome::Pages(prepared, new_history_id))
+    }
+
+    fn handle_api_error(
+        &mut self,
+        error: ApiError,
+        now_ms: i64,
+    ) -> Result<FetchOutcome, SyncError> {
+        if error.code() == ApiErrorCode::NotFound
+            && error.params().get("resource").map(String::as_str) == Some("history")
+        {
+            delete_and_resync(self.conn, self.account_id)?;
+            tracing::warn!(
+                account_id = self.account_id,
+                "history id no longer valid; cache wiped for full resync"
+            );
+            return Ok(FetchOutcome::Resync);
+        }
+        if matches!(error.code(), ApiErrorCode::Quota | ApiErrorCode::Network) {
+            let attempts = load_attempts(self.conn, self.account_id)? + 1;
+            let delay = self.next_delay(attempts);
+            let backoff_until_ms = now_ms + i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+            SyncStateRepo::set_backoff_until(self.conn, self.account_id, Some(backoff_until_ms))?;
+            let state = SyncStateRepo::ensure(self.conn, self.account_id)?;
+            SyncStateRepo::save_cursor(
+                self.conn,
+                self.account_id,
+                state.history_id.as_deref(),
+                state.initial_cursor_json.as_deref(),
+                &incremental_progress_json(attempts),
+            )?;
+            AccountRepo::set_status(self.conn, self.account_id, AccountStatus::Syncing)?;
+            tracing::warn!(
+                account_id = self.account_id,
+                attempt = attempts,
+                backoff_until_ms,
+                code = error.code().as_str(),
+                "rate limited or server error; backing off"
+            );
+            let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+            return Ok(FetchOutcome::BackedOff { backoff_until_ms, delay_ms });
+        }
+        Err(SyncError::Api(error))
+    }
+
+    fn next_delay(&mut self, attempts: u32) -> Duration {
+        let exponent = attempts.saturating_sub(1);
+        match self.rng.as_deref_mut() {
+            Some(rng) => backoff::next_delay_with(exponent, self.base_delay, self.max_delay, rng),
+            None => backoff::next_delay(exponent, self.base_delay, self.max_delay),
+        }
+    }
+}
+
+fn apply_record(
+    conn: &Connection,
+    account_id: &str,
+    record: &PreparedRecord,
+) -> Result<(), SyncError> {
+    for message in &record.messages {
+        let thread_row_id = format!("{account_id}:{}", message.thread_id);
+        let thread_cached: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM threads WHERE id = ?1",
+            params![thread_row_id],
+            |row| row.get(0),
+        )?;
+        if !thread_cached {
+            // History can reference threads this account never listed; a
+            // synthetic record keeps the messages FK valid until a full sync
+            // replaces the metadata.
+            let synthetic = Thread {
+                id: message.thread_id.clone(),
+                history_id: None,
+                messages: vec![message.clone()],
+            };
+            ThreadRepo::upsert(conn, &thread_record(account_id, &synthetic))?;
+        }
+        match store_message(conn, account_id, &message.thread_id, message)? {
+            MessageStoreOutcome::Stored => {}
+            MessageStoreOutcome::SkippedMalformed => {
+                tracing::warn!(
+                    account_id,
+                    provider_message_id = %message.id,
+                    "skipping malformed message from history batch"
+                );
+            }
+        }
+        for label_id in &message.label_ids {
+            ensure_label(conn, account_id, label_id)?;
+            MessageLabelRepo::add(
+                conn,
+                account_id,
+                &message.id,
+                &label_row_id(account_id, label_id),
+            )?;
+        }
+    }
+    for delta in &record.labels_added {
+        ensure_label(conn, account_id, &delta.id)?;
+        let row_id = label_row_id(account_id, &delta.id);
+        for message_id in &delta.message_ids {
+            MessageLabelRepo::add(conn, account_id, message_id, &row_id)?;
+        }
+    }
+    for delta in &record.labels_removed {
+        let row_id = label_row_id(account_id, &delta.id);
+        for message_id in &delta.message_ids {
+            MessageLabelRepo::remove(conn, account_id, message_id, &row_id)?;
+        }
+    }
+    for deleted in &record.messages_deleted {
+        delete_message(conn, account_id, &deleted.message_id)?;
+    }
+    Ok(())
+}
+
+fn delete_message(conn: &Connection, account_id: &str, provider_message_id: &str) -> Result<(), SyncError> {
+    let thread_row_id: Option<String> = conn
+        .query_row(
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND provider_message_id = ?2",
+            params![account_id, provider_message_id],
+            |row| row.get(0),
+        )
+        .ok();
+    // The schema declares no foreign keys, so child rows are removed by hand.
+    conn.execute(
+        "DELETE FROM message_labels
+         WHERE message_id IN (SELECT id FROM messages
+                              WHERE account_id = ?1 AND provider_message_id = ?2)",
+        params![account_id, provider_message_id],
+    )?;
+    conn.execute(
+        "DELETE FROM message_parts
+         WHERE message_id IN (SELECT id FROM messages
+                              WHERE account_id = ?1 AND provider_message_id = ?2)",
+        params![account_id, provider_message_id],
+    )?;
+    conn.execute(
+        "DELETE FROM messages WHERE account_id = ?1 AND provider_message_id = ?2",
+        params![account_id, provider_message_id],
+    )?;
+    if let Some(thread_row_id) = thread_row_id {
+        conn.execute(
+            "UPDATE threads SET unread_count = (
+                SELECT COUNT(*) FROM messages m
+                WHERE m.thread_id = threads.id AND m.unread = 1
+             )
+             WHERE id = ?1",
+            params![thread_row_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_label(conn: &Connection, account_id: &str, provider_label_id: &str) -> Result<(), SyncError> {
+    if LabelRepo::get_by_provider_id(conn, account_id, provider_label_id)?.is_none() {
+        LabelRepo::upsert(
+            conn,
+            &LabelRecord {
+                id: label_row_id(account_id, provider_label_id),
+                account_id: account_id.to_owned(),
+                provider_label_id: provider_label_id.to_owned(),
+                name: provider_label_id.to_owned(),
+                kind: "system".to_owned(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn label_row_id(account_id: &str, provider_label_id: &str) -> String {
+    format!("{account_id}:{provider_label_id}")
+}
