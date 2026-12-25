@@ -20,8 +20,8 @@ use runegale_gmail::api::{
 use runegale_gmail::backoff::Rng;
 use runegale_store::{AccountRepo, LabelRepo, SyncStateRepo, open_db};
 use runegale_sync::{
-    MAX_POLL_INTERVAL_MS, POLL_INTERVAL_MS, PollOutcome, ProgressEvent, ProgressSink, SyncHealth,
-    SyncPoller, check_now_all, sync_health, InitialSync,
+    MAX_POLL_INTERVAL_MS, POLL_INTERVAL_MS, PollOutcome, ProgressEvent, ProgressSink, SyncError,
+    SyncHealth, SyncPoller, check_now_all, sync_health, InitialSync,
 };
 
 const ACCOUNT_ID: &str = "acct-1";
@@ -168,6 +168,13 @@ fn quota_error() -> ApiError {
     let mut params_map = BTreeMap::new();
     params_map.insert("status".to_owned(), "429".to_owned());
     ApiError::new(ApiErrorCode::Quota, params_map)
+}
+
+fn parse_failed_error() -> ApiError {
+    let mut params_map = BTreeMap::new();
+    params_map.insert("status".to_owned(), "400".to_owned());
+    params_map.insert("reason".to_owned(), "Bad Request".to_owned());
+    ApiError::new(ApiErrorCode::ParseFailed, params_map)
 }
 
 fn stale_history_error() -> ApiError {
@@ -407,6 +414,14 @@ fn thread_metadata(conn: &Connection, provider_thread_id: &str) -> (String, Stri
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .expect("thread row")
+}
+
+fn persisted_attempts(conn: &Connection) -> u32 {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        attempts: u32,
+    }
+    serde_json::from_str::<Stored>(&read_state(conn).progress_json).expect("progress json").attempts
 }
 
 fn account_status(conn: &Connection) -> AccountStatus {
@@ -704,6 +719,79 @@ async fn rate_limit_persists_backoff_and_sets_syncing_slowly() {
     assert_eq!(SyncHealth::UpToDate.as_str(), "up-to-date");
     assert_eq!(account_status(&db.conn), AccountStatus::UpToDate);
     assert_eq!(fake.get_message_call_count(), 0);
+}
+
+#[test]
+fn sync_error_api_display_includes_params_sorted_after_code() {
+    assert_eq!(
+        SyncError::Api(parse_failed_error()).to_string(),
+        "gmail api error: parse_failed reason=Bad Request status=400"
+    );
+}
+
+#[tokio::test]
+async fn persistent_parse_failed_backs_off_and_escalates_to_resync() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
+    seed_initial(&mut db, &fake).await;
+
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW).await;
+    let PollOutcome::BackedOff { backoff_until_ms, delay_ms } = outcome else {
+        panic!("expected BackedOff for persistent error, got {outcome:?}");
+    };
+    assert_eq!(delay_ms, 1_000);
+    assert_eq!(backoff_until_ms, NOW + 1_000);
+    assert_eq!(read_state(&db.conn).backoff_until_ms, Some(NOW + 1_000));
+    assert_eq!(persisted_attempts(&db.conn), 1);
+
+    // Inside the backoff window no API call is made.
+    let outcome = tick_backed(&fake, &mut db, NOW + 500).await;
+    assert_eq!(outcome, PollOutcome::BackingOff { until_ms: NOW + 1_000 });
+    assert_eq!(fake.history_call_count(), 1);
+
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW + 1_000).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
+    assert_eq!(persisted_attempts(&db.conn), 2);
+
+    // The threshold escalates instead of backing off forever (#79).
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW + 2_000).await;
+    assert_eq!(outcome, PollOutcome::ResyncRequested);
+    assert_eq!(fake.history_call_count(), 3);
+    assert_eq!(count_messages(&db.conn), 0);
+    assert_eq!(count_threads(&db.conn), 0);
+    assert_eq!(count_labels(&db.conn), 0);
+    assert_eq!(read_history_id(&db.conn), None);
+    let state = read_state(&db.conn);
+    assert_eq!(state.backoff_until_ms, None);
+    assert_eq!(state.next_poll_at_ms, None);
+}
+
+#[tokio::test]
+async fn successful_poll_resets_persistent_failure_attempts() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
+    seed_initial(&mut db, &fake).await;
+
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
+    assert_eq!(persisted_attempts(&db.conn), 1);
+
+    fake.queue_history(page(vec![], "h2"));
+    let outcome = tick_backed(&fake, &mut db, NOW + 1_000).await;
+    assert!(matches!(outcome, PollOutcome::UpToDate));
+    assert_eq!(persisted_attempts(&db.conn), 0, "success resets the attempt counter");
+
+    // Two more failures must not escalate: the counter started over.
+    fake.queue_history(Err(parse_failed_error()));
+    let outcome = tick_backed(&fake, &mut db, NOW + 60_000).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
+    assert_eq!(persisted_attempts(&db.conn), 1);
 }
 
 #[tokio::test]

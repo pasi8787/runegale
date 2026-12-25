@@ -31,7 +31,15 @@ pub enum SyncError {
 impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SyncError::Api(e) => write!(f, "gmail api error: {}", e.code().as_str()),
+            SyncError::Api(e) => {
+                // Params carry the diagnosable cause (status/reason/detail);
+                // raw response bodies never reach them (#73 redaction).
+                write!(f, "gmail api error: {}", e.code().as_str())?;
+                for (key, value) in e.params() {
+                    write!(f, " {key}={value}")?;
+                }
+                Ok(())
+            }
             SyncError::Store(e) => write!(f, "store error: {e}"),
             SyncError::Json(e) => write!(f, "json error: {e}"),
             SyncError::Sql(e) => write!(f, "sql error: {e}"),
