@@ -25,6 +25,7 @@ pub enum SyncError {
     Store(StoreError),
     Json(serde_json::Error),
     Sql(rusqlite::Error),
+    Protocol(&'static str),
 }
 
 impl fmt::Display for SyncError {
@@ -34,6 +35,7 @@ impl fmt::Display for SyncError {
             SyncError::Store(e) => write!(f, "store error: {e}"),
             SyncError::Json(e) => write!(f, "json error: {e}"),
             SyncError::Sql(e) => write!(f, "sql error: {e}"),
+            SyncError::Protocol(e) => write!(f, "thread listing protocol error: {e}"),
         }
     }
 }
@@ -325,6 +327,9 @@ async fn run_phase_b<A: GmailApi>(
     cursor: &mut InitialCursor,
     history_id: Option<&str>,
 ) -> Result<(), SyncError> {
+    if page_size == 0 {
+        return Err(SyncError::Protocol("page size must be positive"));
+    }
     let start = Instant::now();
     sink.on_progress(ProgressEvent {
         phase: InitialPhase::ThreadIndex,
@@ -346,7 +351,11 @@ async fn run_phase_b<A: GmailApi>(
             )?;
         }
         indexed_total += page.threads.len() as u64;
+        let previous_token = cursor.page_token.take();
         cursor.page_token = page.next_page_token.clone();
+        if cursor.page_token.is_some() && cursor.page_token == previous_token {
+            return Err(SyncError::Protocol("page token did not advance"));
+        }
         if let Some(estimate) = page.result_size_estimate {
             cursor.threads_total_estimate = estimate;
         }

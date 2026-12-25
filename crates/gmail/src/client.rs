@@ -88,10 +88,13 @@ impl GmailClient {
         if !status.is_success() {
             return Err(map_error(status, &body, resource, resource_id));
         }
-        serde_json::from_str(&body).map_err(|error| {
+        serde_json::from_str(&body).map_err(|_| {
             let mut params = BTreeMap::new();
             params.insert("resource".to_owned(), resource.to_owned());
-            params.insert("detail".to_owned(), error.to_string());
+            params.insert(
+                "detail".to_owned(),
+                "response deserialization failed".to_owned(),
+            );
             ApiError::new(ApiErrorCode::ParseFailed, params)
         })
     }

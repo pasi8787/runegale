@@ -163,9 +163,10 @@ impl SyncEngine {
     }
 
     pub fn start_account(self: &Arc<Self>, app: &AppHandle, account: Account) {
+        let account_id = account.id.clone();
         {
             let mut running = self.running.lock().expect("engine running lock");
-            if !running.insert(account.id.clone()) {
+            if !running.insert(account_id.clone()) {
                 return;
             }
         }
@@ -175,7 +176,7 @@ impl SyncEngine {
         // task cannot live on tauri's shared runtime. It gets a dedicated
         // thread plus its own current-thread runtime instead; the tokio
         // mutex on the shared connection stays runtime-agnostic.
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("runegale-sync".to_owned())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -183,8 +184,11 @@ impl SyncEngine {
                     .build()
                     .expect("sync runtime could not be built");
                 runtime.block_on(engine.run_account(app, account));
-            })
-            .expect("sync thread could not be spawned");
+            });
+        if spawned.is_err() {
+            self.running.lock().expect("engine running lock").remove(&account_id);
+            tracing::error!("sync worker thread for account {account_id} could not be spawned");
+        }
     }
 
     async fn run_account(self: &Arc<Self>, app: AppHandle, account: Account) {
@@ -284,17 +288,23 @@ impl SyncEngine {
 
     pub async fn check_now(&self, account_id: &str) -> Result<PollOutcome, SyncCheckError> {
         let account = self.account(account_id).await?;
+        if account.status == AccountStatus::ReauthRequired {
+            return Err(SyncCheckError::ReauthRequired);
+        }
         let api = self.client_for(&account);
         let mut conn = self.db.lock().await;
         let mut poller = SyncPoller::new(&api, &mut conn, account_id);
         let now_ms = system_time_ms() as i64;
-        poller.check_now(now_ms).await.map_err(SyncCheckError::Sync)
+        poller.check_now(now_ms).await.map_err(|error| {
+            tracing::warn!(error = %error, "account check now failed");
+            SyncCheckError::Sync(error)
+        })
     }
 
-    pub async fn check_now_all(&self) -> Vec<CheckNowEntry> {
+    pub async fn check_now_all(&self) -> Result<Vec<CheckNowEntry>, SyncCheckError> {
         let accounts = {
             let conn = self.db.lock().await;
-            AccountRepo::list(&conn).unwrap_or_default()
+            AccountRepo::list(&conn)?
         };
         let accounts: Vec<Account> = accounts
             .into_iter()
@@ -308,7 +318,7 @@ impl SyncEngine {
             .collect();
         let mut conn = self.db.lock().await;
         let now_ms = system_time_ms() as i64;
-        check_now_all(&mut conn, &targets, now_ms).await
+        Ok(check_now_all(&mut conn, &targets, now_ms).await)
     }
 
     async fn account(&self, account_id: &str) -> Result<Account, SyncCheckError> {
@@ -374,6 +384,7 @@ fn is_invalid_grant(error: &SyncError) -> bool {
 #[derive(Debug)]
 pub enum SyncCheckError {
     AccountNotFound,
+    ReauthRequired,
     Sync(SyncError),
     Store(runegale_store::StoreError),
 }
@@ -382,6 +393,7 @@ impl SyncCheckError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::AccountNotFound => "account_not_found",
+            Self::ReauthRequired => "reauth_required",
             Self::Sync(_) | Self::Store(_) => "sync",
         }
     }
@@ -391,13 +403,22 @@ impl std::fmt::Display for SyncCheckError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AccountNotFound => f.write_str("account not found"),
-            Self::Sync(error) => write!(f, "sync check failed: {}", error),
-            Self::Store(error) => write!(f, "local account storage failed: {error}"),
+            Self::ReauthRequired => f.write_str("account requires reconnection"),
+            Self::Sync(_) => f.write_str("sync check failed"),
+            Self::Store(_) => f.write_str("local account storage failed"),
         }
     }
 }
 
-impl std::error::Error for SyncCheckError {}
+impl std::error::Error for SyncCheckError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sync(error) => Some(error),
+            Self::Store(error) => Some(error),
+            Self::AccountNotFound | Self::ReauthRequired => None,
+        }
+    }
+}
 
 impl From<runegale_store::StoreError> for SyncCheckError {
     fn from(error: runegale_store::StoreError) -> Self {

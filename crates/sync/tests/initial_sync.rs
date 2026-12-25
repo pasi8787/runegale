@@ -16,7 +16,7 @@ use runegale_gmail::api::{
     MessagePage, MessagePart, Profile, Thread, ThreadPage,
 };
 use runegale_store::{AccountRepo, open_db};
-use runegale_sync::{InitialCursor, InitialPhase, InitialSync, ProgressEvent, ProgressSink};
+use runegale_sync::{InitialCursor, InitialPhase, InitialSync, ProgressEvent, ProgressSink, SyncError};
 
 const ACCOUNT_ID: &str = "acct-1";
 
@@ -32,6 +32,7 @@ struct FakeState {
     thread_ids: Vec<String>,
     fail_list_on_call: Option<usize>,
     fail_get_threads: HashMap<String, ()>,
+    repeat_page_token: Option<String>,
     list_calls: usize,
     get_calls: Vec<String>,
 }
@@ -90,6 +91,11 @@ impl FakeGmailApi {
         self
     }
 
+    fn repeat_page_token(mut self, token: &str) -> Self {
+        self.state.get_mut().unwrap().repeat_page_token = Some((*token).to_owned());
+        self
+    }
+
     fn clear_failures(&self) {
         let mut st = self.state.lock().unwrap();
         st.fail_list_on_call = None;
@@ -138,7 +144,10 @@ impl GmailApi for FakeGmailApi {
             .filter_map(|id| st.threads.get(id))
             .map(|t| Thread { messages: vec![], ..t.clone() })
             .collect();
-        let next = if end < st.thread_ids.len() { Some(end.to_string()) } else { None };
+        let mut next = if end < st.thread_ids.len() { Some(end.to_string()) } else { None };
+        if let Some(token) = &st.repeat_page_token {
+            next = Some(token.clone());
+        }
         Ok(ThreadPage {
             threads,
             next_page_token: next,
@@ -494,6 +503,52 @@ async fn phase_b_persists_cursor_after_each_page() {
     );
     assert_eq!(count_threads(&db.conn), 5);
     assert_eq!(report.threads_indexed, 5);
+}
+
+#[tokio::test]
+async fn phase_b_errors_when_page_token_does_not_advance() {
+    let mut db = setup();
+    let sink = NullSink;
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 3)
+        .with_thread_ids(&["t1", "t2", "t3"])
+        .repeat_page_token("1");
+
+    let error = {
+        let mut sync =
+            InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(2);
+        sync.run().await.expect_err("a repeating page token must fail the sync")
+    };
+
+    assert!(
+        matches!(error, SyncError::Protocol(_)),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        fake.list_call_count(),
+        2,
+        "the loop must stop instead of spinning forever"
+    );
+}
+
+#[tokio::test]
+async fn phase_b_rejects_zero_page_size() {
+    let mut db = setup();
+    let sink = NullSink;
+    let fake =
+        FakeGmailApi::new().with_profile("history-42", 3).with_thread_ids(&["t1", "t2", "t3"]);
+
+    let error = {
+        let mut sync =
+            InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(0);
+        sync.run().await.expect_err("zero page size must fail the sync")
+    };
+
+    assert!(
+        matches!(error, SyncError::Protocol(_)),
+        "unexpected error: {error}"
+    );
+    assert_eq!(fake.list_call_count(), 0, "no listing call may run with page size 0");
 }
 
 #[tokio::test]

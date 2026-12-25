@@ -60,6 +60,32 @@ async fn client_sends_bearer_token_without_logging_it() {
 }
 
 #[tokio::test]
+async fn parse_failure_detail_does_not_embed_response_text() {
+    let body = serde_json::json!({
+        "emailAddress": "me@example.com",
+        "messagesTotal": "not-a-number",
+        "threadsTotal": 5,
+        "historyId": "42",
+    })
+    .to_string();
+    let server = StubTokenServer::start(vec![(200, body)]).await;
+    let client = client_for(&server, "token");
+
+    let error = client.profile().await.expect_err("malformed profile must fail");
+    assert_eq!(error.code(), ApiErrorCode::ParseFailed);
+    let detail = error
+        .params()
+        .get("detail")
+        .map(String::as_str)
+        .expect("detail param");
+    assert_eq!(detail, "response deserialization failed");
+    assert!(
+        !detail.contains("not-a-number"),
+        "response text leaked into detail: {detail}"
+    );
+}
+
+#[tokio::test]
 async fn list_threads_builds_expected_url_and_parses_page() {
     let page = serde_json::json!({
         "threads": [

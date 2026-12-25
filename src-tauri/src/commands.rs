@@ -177,7 +177,7 @@ pub fn account_check_now(
 pub fn check_now_global(
     state: State<'_, AppState>,
 ) -> Result<Vec<CheckNowDto>, SyncCheckError> {
-    let entries = sync_runtime().block_on(state.engine().check_now_all());
+    let entries = sync_runtime().block_on(state.engine().check_now_all())?;
     Ok(entries
         .iter()
         .map(|entry| CheckNowDto::from_entry(&entry.account_id, &entry.outcome))
