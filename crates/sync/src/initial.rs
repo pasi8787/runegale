@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use runegale_domain::ApiError;
 use runegale_gmail::api::{
-    GmailApi, Message, MessageFormat, MessageHeader, MessagePart, Thread, ThreadPage,
-    DEFAULT_PAGE_SIZE,
+    GmailApi, Message, MessageHeader, MessagePart, Thread, ThreadPage, DEFAULT_PAGE_SIZE,
 };
 use runegale_store::{
     LabelRecord, LabelRepo, MessageRecord, MessageRepo, ParseStatus, PartRecord, PartRepo,
@@ -78,7 +77,6 @@ impl From<rusqlite::Error> for SyncError {
 pub enum InitialPhase {
     ProfileLabels,
     ThreadIndex,
-    MessageBodies,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,10 +95,6 @@ pub struct InitialCursor {
     #[serde(default)]
     pub page_token: Option<String>,
     #[serde(default)]
-    pub last_thread_id: Option<String>,
-    #[serde(default)]
-    pub messages_fetched: u64,
-    #[serde(default)]
     pub threads_total_estimate: u64,
     #[serde(default)]
     pub completed: bool,
@@ -112,7 +106,6 @@ enum Stage {
     #[default]
     A,
     B,
-    C,
     Done,
 }
 
@@ -214,7 +207,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             stage = Stage::B;
         }
 
-        if stage < Stage::C {
+        if stage < Stage::Done {
             run_phase_b(
                 api,
                 sink,
@@ -226,19 +219,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
                 history_id.as_deref(),
             )
             .await?;
-            stage = Stage::C;
-        }
-
-        if stage < Stage::Done {
-            run_phase_c(
-                api,
-                sink,
-                account_id,
-                self.conn,
-                &mut cursor,
-                history_id.as_deref(),
-            )
-            .await?;
+            stage = Stage::Done;
         }
 
         // Accounts that completed before the completion flag existed carry
@@ -386,14 +367,16 @@ async fn run_phase_b<A: GmailApi>(
         if let Some(estimate) = page.result_size_estimate {
             cursor.threads_total_estimate = estimate;
         }
-        let next_stage = if cursor.page_token.is_none() {
-            Stage::C
-        } else {
-            Stage::B
-        };
+        // The final page commits the completion flag atomically with the
+        // cursor and the done stage: no run can observe a finished thread
+        // index with an incomplete cursor (#78 review).
+        let finalizing = cursor.page_token.is_none();
+        if finalizing {
+            cursor.completed = true;
+        }
         let progress = ProgressState {
             phase: PHASE_INITIAL.to_string(),
-            stage: next_stage,
+            stage: if finalizing { Stage::Done } else { Stage::B },
         };
         SyncStateRepo::save_cursor(
             &tx,
@@ -421,103 +404,6 @@ async fn run_phase_b<A: GmailApi>(
         elapsed_ms = elapsed.as_millis(),
         threads_indexed = indexed_total,
         "initial sync phase B complete"
-    );
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_phase_c<A: GmailApi>(
-    api: &A,
-    sink: &dyn ProgressSink,
-    account_id: &str,
-    conn: &mut Connection,
-    cursor: &mut InitialCursor,
-    history_id: Option<&str>,
-) -> Result<(), SyncError> {
-    let start = Instant::now();
-    sink.on_progress(ProgressEvent {
-        phase: InitialPhase::MessageBodies,
-        fetched: cursor.messages_fetched,
-        total_estimate: cursor.threads_total_estimate,
-    });
-
-    let thread_ids = ordered_thread_ids(conn, account_id)?;
-    let start_index = match &cursor.last_thread_id {
-        Some(last) => thread_ids
-            .iter()
-            .position(|t| t == last)
-            .map(|i| i + 1)
-            .unwrap_or(0),
-        None => 0,
-    };
-
-    let mut stored_total = 0u64;
-    for provider_thread_id in thread_ids.iter().skip(start_index) {
-        let thread: Thread = api
-            .get_thread(provider_thread_id, MessageFormat::Full)
-            .await?;
-
-        let tx = conn.transaction()?;
-        ThreadRepo::upsert(&tx, &thread_record(account_id, &thread))?;
-        let mut stored_in_thread = 0u64;
-        for message in &thread.messages {
-            match store_message(&tx, account_id, provider_thread_id, message)? {
-                MessageStoreOutcome::Stored => stored_in_thread += 1,
-                MessageStoreOutcome::SkippedMalformed => {
-                    tracing::warn!(
-                        provider_thread_id = %provider_thread_id,
-                        provider_message_id = %message.id,
-                        "skipping malformed message during initial sync"
-                    );
-                }
-            }
-        }
-        cursor.last_thread_id = Some(provider_thread_id.clone());
-        cursor.messages_fetched += stored_in_thread;
-        stored_total += stored_in_thread;
-        let progress = ProgressState {
-            phase: PHASE_INITIAL.to_string(),
-            stage: Stage::C,
-        };
-        SyncStateRepo::save_cursor(
-            &tx,
-            account_id,
-            history_id,
-            Some(&serde_json::to_string(cursor)?),
-            &serde_json::to_string(&progress)?,
-        )?;
-        tx.commit()?;
-
-        sink.on_progress(ProgressEvent {
-            phase: InitialPhase::MessageBodies,
-            fetched: cursor.messages_fetched,
-            total_estimate: cursor.threads_total_estimate,
-        });
-    }
-
-    let tx = conn.transaction()?;
-    cursor.completed = true;
-    let progress = ProgressState {
-        phase: PHASE_INITIAL.to_string(),
-        stage: Stage::Done,
-    };
-    SyncStateRepo::save_cursor(
-        &tx,
-        account_id,
-        history_id,
-        Some(&serde_json::to_string(cursor)?),
-        &serde_json::to_string(&progress)?,
-    )?;
-    tx.commit()?;
-
-    let elapsed = start.elapsed();
-    tracing::info!(
-        phase = "message_bodies",
-        elapsed_ms = elapsed.as_millis(),
-        threads = thread_ids.len() as u64,
-        messages_stored = stored_total,
-        "initial sync phase C complete"
     );
 
     Ok(())
@@ -561,16 +447,6 @@ fn thread_latest_date(thread: &Thread) -> i64 {
         .filter_map(|m| m.internal_date.as_deref()?.parse::<i64>().ok())
         .max()
         .unwrap_or(0)
-}
-
-fn ordered_thread_ids(conn: &Connection, account_id: &str) -> Result<Vec<String>, SyncError> {
-    let mut stmt =
-        conn.prepare("SELECT provider_thread_id FROM threads WHERE account_id = ?1 ORDER BY id ASC")?;
-    let rows = stmt
-        .query_map([account_id], |row| row.get::<_, String>(0))?
-        .filter_map(Result::ok)
-        .collect();
-    Ok(rows)
 }
 
 pub(crate) fn store_message(

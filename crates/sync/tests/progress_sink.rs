@@ -47,21 +47,16 @@ fn progress_sink_emits_phase_fetched_and_estimate() {
         fetched: 42,
         total_estimate: 100,
     });
-    sink.on_progress(ProgressEvent {
-        phase: InitialPhase::MessageBodies,
-        fetched: 7,
-        total_estimate: 100,
-    });
 
     let events = recorded(&recorder);
-    assert_eq!(events.len(), 3, "one event per progress callback");
-    let expected_phases = ["profile_labels", "thread_index", "message_bodies"];
+    assert_eq!(events.len(), 2, "one event per progress callback");
+    let expected_phases = ["profile_labels", "thread_index"];
     for (index, (name, payload)) in events.iter().enumerate() {
         assert_eq!(name, "sync://progress");
         let expected = SyncProgressPayload {
             phase: expected_phases[index],
-            fetched: [0, 42, 7][index],
-            total_estimate: [0, 100, 100][index],
+            fetched: [0, 42][index],
+            total_estimate: [0, 100][index],
         };
         assert_eq!(
             serde_json::to_value(&expected).unwrap(),

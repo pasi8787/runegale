@@ -299,6 +299,48 @@ fn thread_with(id: &str, messages: Vec<Message>) -> Thread {
     Thread { id: (*id).to_owned(), history_id: None, messages }
 }
 
+fn make_msg(id: &str, thread_id: &str, payload: MessagePart) -> Message {
+    Message {
+        id: (*id).to_owned(),
+        thread_id: (*thread_id).to_owned(),
+        snippet: Some("snippet".to_owned()),
+        history_id: None,
+        label_ids: vec![],
+        internal_date: Some("1700000000000".to_owned()),
+        payload: Some(payload),
+    }
+}
+
+fn attachment_part(mime: &str, filename: &str, attachment_id: &str) -> MessagePart {
+    MessagePart {
+        part_id: None,
+        mime_type: Some((*mime).to_owned()),
+        filename: Some((*filename).to_owned()),
+        headers: vec![],
+        body: Some(MessageBodyData {
+            attachment_id: Some((*attachment_id).to_owned()),
+            size: Some(1234),
+            data: None,
+        }),
+        parts: vec![],
+    }
+}
+
+fn malformed_part(text: &str) -> MessagePart {
+    MessagePart {
+        part_id: None,
+        mime_type: Some("text/plain".to_owned()),
+        filename: None,
+        headers: vec![],
+        body: Some(MessageBodyData {
+            attachment_id: None,
+            size: Some(text.len() as u64),
+            data: Some((*text).to_owned()),
+        }),
+        parts: vec![],
+    }
+}
+
 fn history_record(id: &str) -> HistoryRecord {
     HistoryRecord {
         id: (*id).to_owned(),
@@ -340,6 +382,22 @@ async fn seed_initial(db: &mut TempDb, fake: &FakeGmailApi) -> String {
         .await
         .expect("initial sync");
     report.history_id.expect("initial sync records a history id")
+}
+
+// Initial sync is metadata-only (ADR 0009), so tests that need stored
+// messages seed them through a history batch and clear the poll schedule.
+async fn seed_message(
+    db: &mut TempDb,
+    fake: &FakeGmailApi,
+    messages: Vec<Message>,
+    history_id: &str,
+) {
+    let mut record = history_record(history_id);
+    record.messages_added.extend(messages.into_iter().map(added));
+    fake.queue_history(page(vec![record], history_id));
+    let outcome = tick(fake, db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }), "seed failed: {outcome:?}");
+    SyncStateRepo::set_next_poll_at(&db.conn, ACCOUNT_ID, None).expect("clear schedule");
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +450,41 @@ fn count_labels(conn: &Connection) -> i64 {
 fn count_parts(conn: &Connection) -> i64 {
     conn.query_row("SELECT COUNT(*) FROM message_parts", [], |row| row.get(0))
         .expect("count parts")
+}
+
+fn count_message_by_provider_id(conn: &Connection, provider_message_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE provider_message_id = ?1 AND account_id = ?2",
+        params![provider_message_id, ACCOUNT_ID],
+        |r| r.get(0),
+    )
+    .expect("count query")
+}
+
+fn parts_for(conn: &Connection, provider_message_id: &str) -> Vec<(i64, String, String, bool, Option<String>)> {
+    conn.prepare(
+        "SELECT mp.part_order, mp.mime_type, mp.body, mp.is_attachment, mp.file_name
+         FROM message_parts mp JOIN messages m ON mp.message_id = m.id
+         WHERE m.provider_message_id = ?1 AND m.account_id = ?2
+         ORDER BY mp.part_order",
+    )
+    .expect("prepare")
+    .query_map(params![provider_message_id, ACCOUNT_ID], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .expect("query")
+    .map(|r| r.expect("row"))
+    .collect()
+}
+
+fn read_raw(conn: &Connection, provider_message_id: &str) -> (Option<Vec<u8>>, String, String) {
+    conn.query_row(
+        "SELECT raw, raw_state, parse_status FROM messages \
+         WHERE provider_message_id = ?1 AND account_id = ?2",
+        params![provider_message_id, ACCOUNT_ID],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .expect("message row")
 }
 
 fn message_unread(conn: &Connection, provider_message_id: &str) -> i64 {
@@ -488,6 +581,7 @@ async fn history_batch_and_new_history_id_commit_together() {
     let fake = FakeGmailApi::new();
     fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
     assert_eq!(seed_initial(&mut db, &fake).await, "h1");
+    seed_message(&mut db, &fake, vec![inline_msg("m1", "t1", "one")], "h1b").await;
 
     // Page 1 carries a batch but page 2 fails: the poll must commit nothing,
     // so a crash here replays at most the last batch.
@@ -503,7 +597,7 @@ async fn history_batch_and_new_history_id_commit_together() {
     let outcome = tick(&fake, &mut db, NOW).await;
     assert!(matches!(outcome, PollOutcome::BackedOff { .. }));
     assert_eq!(count_messages(&db.conn), 1, "failed fetch must not apply page 1");
-    assert_eq!(read_history_id(&db.conn).as_deref(), Some("h1"));
+    assert_eq!(read_history_id(&db.conn).as_deref(), Some("h1b"));
 
     // After the backoff window, a clean retry commits batch + cursor together.
     let until = read_state(&db.conn).backoff_until_ms.expect("backoff persisted");
@@ -528,6 +622,7 @@ async fn unread_label_change_updates_badge_source() {
     let fake = FakeGmailApi::new();
     fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
     seed_initial(&mut db, &fake).await;
+    seed_message(&mut db, &fake, vec![inline_msg("m1", "t1", "one")], "h1b").await;
     assert_eq!(message_unread(&db.conn, "m1"), 0);
     assert_eq!(thread_unread_count(&db.conn, "t1"), 0);
 
@@ -562,6 +657,13 @@ async fn deleted_message_removed_from_cache() {
         vec![inline_msg("m1", "t1", "one"), inline_msg("m2", "t1", "two")],
     ));
     seed_initial(&mut db, &fake).await;
+    seed_message(
+        &mut db,
+        &fake,
+        vec![inline_msg("m1", "t1", "one"), inline_msg("m2", "t1", "two")],
+        "h1b",
+    )
+    .await;
 
     let mut unread_record = history_record("h2");
     unread_record.labels_added.push(label_delta(UNREAD, &["m1"]));
@@ -616,6 +718,13 @@ async fn existing_thread_metadata_refreshed_on_messages_added() {
         vec![dated_msg("m1", "t1", "First", "first snippet", "1700000000000", "one")],
     ));
     seed_initial(&mut db, &fake).await;
+    seed_message(
+        &mut db,
+        &fake,
+        vec![dated_msg("m1", "t1", "First", "first snippet", "1700000000000", "one")],
+        "h1b",
+    )
+    .await;
     assert_eq!(
         thread_metadata(&db.conn, "t1"),
         ("First".to_owned(), "first snippet".to_owned(), 1_700_000_000_000)
@@ -662,6 +771,7 @@ async fn stale_history_id_triggers_full_resync_via_delete_and_resync() {
     let fake = FakeGmailApi::new();
     fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
     seed_initial(&mut db, &fake).await;
+    seed_message(&mut db, &fake, vec![inline_msg("m1", "t1", "one")], "h1b").await;
     assert_eq!(count_messages(&db.conn), 1);
 
     fake.queue_history(Err(stale_history_error()));
@@ -684,7 +794,8 @@ async fn stale_history_id_triggers_full_resync_via_delete_and_resync() {
         .await
         .expect("resync after stale history");
     assert_eq!(report.history_id.as_deref(), Some("h1"));
-    assert_eq!(count_messages(&db.conn), 1);
+    // Metadata-only resync re-indexes threads without message bodies (ADR 0009).
+    assert_eq!(count_messages(&db.conn), 0);
     assert_eq!(count_threads(&db.conn), 1);
     assert_eq!(read_history_id(&db.conn).as_deref(), Some("h1"));
 }
@@ -886,6 +997,7 @@ async fn check_now_runs_off_schedule_and_bypasses_backoff() {
     let fake = FakeGmailApi::new();
     fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
     seed_initial(&mut db, &fake).await;
+    seed_message(&mut db, &fake, vec![inline_msg("m1", "t1", "one")], "h1b").await;
 
     SyncStateRepo::set_next_poll_at(&db.conn, ACCOUNT_ID, Some(NOW + 3_600_000)).expect("set schedule");
     SyncStateRepo::set_backoff_until(&db.conn, ACCOUNT_ID, Some(NOW + 3_600_000)).expect("set backoff");
@@ -896,7 +1008,8 @@ async fn check_now_runs_off_schedule_and_bypasses_backoff() {
 
     let outcome = check_now(&fake, &mut db, NOW).await;
     assert!(matches!(outcome, PollOutcome::Applied { .. }));
-    assert_eq!(fake.history_call_count(), 1);
+    // The seed_message batch already consumed one history call.
+    assert_eq!(fake.history_call_count(), 2);
     assert_eq!(count_messages(&db.conn), 2);
     let state = read_state(&db.conn);
     assert_eq!(state.backoff_until_ms, None, "success clears the backoff window");
@@ -908,12 +1021,12 @@ async fn check_now_runs_off_schedule_and_bypasses_backoff() {
     fake.queue_history(page(vec![], "h3"));
     let outcome = tick(&fake, &mut db, NOW + 60_000).await;
     assert_eq!(outcome, PollOutcome::BackingOff { until_ms: NOW + 3_600_000 });
-    assert_eq!(fake.history_call_count(), 1);
+    assert_eq!(fake.history_call_count(), 2);
 
     // Check-now runs again despite the window.
     let outcome = check_now(&fake, &mut db, NOW + 60_000).await;
     assert_eq!(outcome, PollOutcome::UpToDate);
-    assert_eq!(fake.history_call_count(), 2);
+    assert_eq!(fake.history_call_count(), 3);
     assert_eq!(read_history_id(&db.conn).as_deref(), Some("h3"));
 }
 
@@ -1008,4 +1121,306 @@ async fn check_now_all_sweeps_every_account() {
         &PollOutcome::NeedsInitialSync
     );
     assert_eq!(fake.history_call_count(), 0, "needs-initial-sync makes no history call");
+}
+
+// ---------------------------------------------------------------------------
+// Message body storage (relocated from the initial sync suite: bodies now
+// arrive only through incremental history batches, ADR 0009)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn history_batch_stores_raw_mime_and_inline_part_bodies() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    let headers = vec![header("Subject", "Hello there"), header("From", "alice@example.com")];
+    let msg = make_msg("m1", "t1", text_part(headers, "text/plain", "Hello world"));
+    let mut record = history_record("h2");
+    record.messages_added.push(added(msg));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let (raw, raw_state, parse_status) = read_raw(&db.conn, "m1");
+    assert_eq!(raw_state, "stored");
+    assert_eq!(parse_status, "parsed");
+    let raw_str = String::from_utf8(raw.expect("raw mime present")).expect("utf8");
+    assert!(raw_str.contains("Hello world"), "raw must contain decoded inline body: {raw_str}");
+    assert!(raw_str.contains("Subject: Hello there"));
+
+    let parts = parts_for(&db.conn, "m1");
+    assert_eq!(parts.len(), 1);
+    let (part_order, mime, body, is_attachment, file_name) = &parts[0];
+    assert_eq!(*part_order, 0);
+    assert_eq!(mime, "text/plain");
+    assert_eq!(body, "Hello world");
+    assert!(!*is_attachment);
+    assert_eq!(file_name.as_deref(), None);
+}
+
+#[tokio::test]
+async fn history_batch_stores_attachments_metadata_only() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    let root = MessagePart {
+        part_id: None,
+        mime_type: Some("multipart/mixed".to_owned()),
+        filename: None,
+        headers: vec![header("Subject", "Attachment test"), header("From", "alice@example.com")],
+        body: None,
+        parts: vec![
+            text_part(vec![], "text/plain", "inline text"),
+            attachment_part("application/pdf", "doc.pdf", "att-1"),
+        ],
+    };
+    let mut record = history_record("h2");
+    record.messages_added.push(added(make_msg("m1", "t1", root)));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let parts = parts_for(&db.conn, "m1");
+    assert_eq!(parts.len(), 2);
+
+    let attachment = parts.iter().find(|p| p.3).expect("attachment part present");
+    assert_eq!(attachment.1, "application/pdf");
+    assert_eq!(attachment.2, "", "attachment body must be empty (metadata only)");
+    assert_eq!(attachment.4.as_deref(), Some("doc.pdf"));
+
+    let inline = parts.iter().find(|p| !p.3).expect("inline part present");
+    assert_eq!(inline.2, "inline text");
+    assert_eq!(inline.4.as_deref(), None);
+
+    let (raw, _, _) = read_raw(&db.conn, "m1");
+    let raw_str = String::from_utf8(raw.expect("raw mime present")).expect("utf8");
+    assert!(raw_str.contains("doc.pdf"), "attachment filename must appear in raw MIME");
+}
+
+#[tokio::test]
+async fn malformed_message_does_not_abort_batch() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    // t1 holds a valid message (m1) and a malformed one (m2); t2 holds a valid m3.
+    let m2 = make_msg("m2", "t1", malformed_part("@@@not-base64@@@"));
+    let mut record = history_record("h2");
+    record.messages_added.push(added(inline_msg("m1", "t1", "valid body")));
+    record.messages_added.push(added(m2));
+    record.messages_added.push(added(inline_msg("m3", "t2", "other body")));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(
+        matches!(outcome, PollOutcome::Applied { .. }),
+        "the batch must commit despite one malformed message, got {outcome:?}"
+    );
+
+    // m1 and m3 stored; m2 skipped without aborting the batch.
+    assert_eq!(count_messages(&db.conn), 2);
+    assert_eq!(count_message_by_provider_id(&db.conn, "m1"), 1);
+    assert_eq!(count_message_by_provider_id(&db.conn, "m2"), 0, "malformed message must be skipped");
+    assert_eq!(count_message_by_provider_id(&db.conn, "m3"), 1, "later messages must still be processed");
+    assert_eq!(read_history_id(&db.conn).as_deref(), Some("h2"));
+}
+
+#[tokio::test]
+async fn thread_metadata_filled_from_added_messages() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![]));
+    seed_initial(&mut db, &fake).await;
+
+    // Metadata-only initial sync leaves t1 without subject/snippet; the first
+    // history batch carrying real messages must fill them in.
+    let first = {
+        let mut m = make_msg("m1", "t1", text_part(vec![], "text/plain", "first body"));
+        m.snippet = Some(String::new());
+        m
+    };
+    let second = {
+        let mut m = make_msg(
+            "m2",
+            "t1",
+            text_part(vec![header("Subject", "Thread subject")], "text/plain", "second body"),
+        );
+        m.snippet = Some("second snippet".to_owned());
+        m.internal_date = Some("1700000009000".to_owned());
+        m
+    };
+    let mut record = history_record("h2");
+    record.messages_added.push(added(first));
+    record.messages_added.push(added(second));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let (subject, snippet, latest_date_ms) = thread_metadata(&db.conn, "t1");
+    assert_eq!(subject, "Thread subject", "subject must come from the added messages, not an empty index row");
+    assert_eq!(snippet, "second snippet", "snippet must skip empty snippets of earlier messages");
+    assert_eq!(latest_date_ms, 1700000009000);
+}
+
+#[tokio::test]
+async fn inline_cid_image_is_decoded_not_treated_as_attachment() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    let image_bytes: [u8; 10] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE];
+    let cid_part = MessagePart {
+        part_id: None,
+        mime_type: Some("image/png".to_owned()),
+        filename: None,
+        headers: vec![
+            header("Content-Disposition", "inline"),
+            header("Content-Type", "image/png"),
+        ],
+        body: Some(MessageBodyData {
+            attachment_id: Some("cid-image-1".to_owned()),
+            size: Some(image_bytes.len() as u64),
+            data: Some(STANDARD.encode(image_bytes)),
+        }),
+        parts: vec![],
+    };
+    let root = MessagePart {
+        part_id: None,
+        mime_type: Some("multipart/mixed".to_owned()),
+        filename: None,
+        headers: vec![header("Subject", "CID image")],
+        body: None,
+        parts: vec![cid_part],
+    };
+    let mut record = history_record("h2");
+    record.messages_added.push(added(make_msg("m1", "t1", root)));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let parts = parts_for(&db.conn, "m1");
+    assert_eq!(parts.len(), 1);
+    let (part_order, mime, body, is_attachment, file_name) = &parts[0];
+    assert_eq!(*part_order, 0);
+    assert_eq!(mime, "image/png");
+    assert!(!*is_attachment, "inline CID part must not be classified as an attachment");
+    assert_eq!(file_name.as_deref(), None);
+    // Non-UTF-8 inline binary is kept losslessly as base64.
+    assert_eq!(body, &STANDARD.encode(image_bytes));
+}
+
+#[tokio::test]
+async fn text_part_uses_declared_charset() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    // "café" in ISO-8859-1; 0xE9 alone is not valid UTF-8.
+    let latin1_body: [u8; 4] = [0x63, 0x61, 0x66, 0xE9];
+    let part = MessagePart {
+        part_id: None,
+        mime_type: Some("text/plain".to_owned()),
+        filename: None,
+        headers: vec![header("Content-Type", "text/plain; charset=iso-8859-1")],
+        body: Some(MessageBodyData {
+            attachment_id: None,
+            size: Some(latin1_body.len() as u64),
+            data: Some(STANDARD.encode(latin1_body)),
+        }),
+        parts: vec![],
+    };
+    let mut record = history_record("h2");
+    record.messages_added.push(added(make_msg("m1", "t1", part)));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let parts = parts_for(&db.conn, "m1");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].2, "café", "body must be decoded with the declared charset");
+}
+
+#[tokio::test]
+async fn invalid_utf8_text_part_is_skipped_without_lossy_mangling() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    // 0xFF is not valid UTF-8 and no charset is declared, so the message must
+    // be skipped instead of stored with lossy replacement characters.
+    let bad_body: [u8; 3] = [0x68, 0x69, 0xFF];
+    let part = MessagePart {
+        part_id: None,
+        mime_type: Some("text/plain".to_owned()),
+        filename: None,
+        headers: vec![],
+        body: Some(MessageBodyData {
+            attachment_id: None,
+            size: Some(bad_body.len() as u64),
+            data: Some(STANDARD.encode(bad_body)),
+        }),
+        parts: vec![],
+    };
+    let mut record = history_record("h2");
+    record.messages_added.push(added(make_msg("m1", "t1", part)));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }), "got {outcome:?}");
+    assert_eq!(
+        count_message_by_provider_id(&db.conn, "m1"),
+        0,
+        "invalid UTF-8 must not be stored with lossy replacements"
+    );
+}
+
+#[tokio::test]
+async fn base64_inline_body_tolerates_whitespace() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    let encoded = STANDARD.encode("hello world");
+    let wrapped: String = encoded
+        .as_bytes()
+        .chunks(4)
+        .map(|chunk| std::str::from_utf8(chunk).expect("base64 is ascii").to_owned())
+        .collect::<Vec<String>>()
+        .join("\r\n");
+    let part = MessagePart {
+        part_id: None,
+        mime_type: Some("text/plain".to_owned()),
+        filename: None,
+        headers: vec![],
+        body: Some(MessageBodyData {
+            attachment_id: None,
+            size: Some(11),
+            data: Some(wrapped),
+        }),
+        parts: vec![],
+    };
+    let mut record = history_record("h2");
+    record.messages_added.push(added(make_msg("m1", "t1", part)));
+    fake.queue_history(page(vec![record], "h2"));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let parts = parts_for(&db.conn, "m1");
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].2, "hello world", "base64 line breaks must be tolerated");
 }

@@ -35,7 +35,6 @@ struct FakeState {
     threads: HashMap<String, Thread>,
     thread_ids: Vec<String>,
     fail_list_on_call: Option<usize>,
-    fail_get_threads: HashMap<String, ()>,
     repeat_page_token: Option<String>,
     list_calls: usize,
     get_calls: Vec<String>,
@@ -91,20 +90,13 @@ impl FakeGmailApi {
         self
     }
 
-    fn fail_get_thread(mut self, id: &str) -> Self {
-        self.state.get_mut().unwrap().fail_get_threads.insert((*id).to_owned(), ());
-        self
-    }
-
     fn repeat_page_token(mut self, token: &str) -> Self {
         self.state.get_mut().unwrap().repeat_page_token = Some((*token).to_owned());
         self
     }
 
     fn clear_failures(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.fail_list_on_call = None;
-        st.fail_get_threads.clear();
+        self.state.lock().unwrap().fail_list_on_call = None;
     }
 
     fn list_call_count(&self) -> usize {
@@ -147,7 +139,7 @@ impl GmailApi for FakeGmailApi {
         let end = start.saturating_add(page_size as usize).min(st.thread_ids.len());
         let ids: Vec<String> = st.thread_ids[start..end].to_vec();
         // The Gmail API returns threads without message payloads in list responses;
-        // phase C fetches full messages via get_thread.
+        // bodies are fetched lazily by incremental sync (ADR 0009).
         let threads: Vec<Thread> = ids
             .iter()
             .filter_map(|id| st.threads.get(id))
@@ -167,9 +159,6 @@ impl GmailApi for FakeGmailApi {
     async fn get_thread(&self, id: &str, _format: MessageFormat) -> Result<Thread, ApiError> {
         let mut st = self.state.lock().unwrap();
         st.get_calls.push((*id).to_owned());
-        if st.fail_get_threads.contains_key(id) {
-            return Err(network_error());
-        }
         st.threads.get(id).cloned().ok_or_else(network_error)
     }
 
@@ -260,10 +249,6 @@ fn setup() -> TempDb {
     TempDb { dir, conn }
 }
 
-fn header(name: &str, value: &str) -> MessageHeader {
-    MessageHeader { name: (*name).to_owned(), value: (*value).to_owned() }
-}
-
 fn text_part(headers: Vec<MessageHeader>, mime: &str, text: &str) -> MessagePart {
     MessagePart {
         part_id: None,
@@ -274,36 +259,6 @@ fn text_part(headers: Vec<MessageHeader>, mime: &str, text: &str) -> MessagePart
             attachment_id: None,
             size: Some(text.len() as u64),
             data: Some(STANDARD.encode(text)),
-        }),
-        parts: vec![],
-    }
-}
-
-fn attachment_part(mime: &str, filename: &str, attachment_id: &str) -> MessagePart {
-    MessagePart {
-        part_id: None,
-        mime_type: Some((*mime).to_owned()),
-        filename: Some((*filename).to_owned()),
-        headers: vec![],
-        body: Some(MessageBodyData {
-            attachment_id: Some((*attachment_id).to_owned()),
-            size: Some(1234),
-            data: None,
-        }),
-        parts: vec![],
-    }
-}
-
-fn malformed_part(text: &str) -> MessagePart {
-    MessagePart {
-        part_id: None,
-        mime_type: Some("text/plain".to_owned()),
-        filename: None,
-        headers: vec![],
-        body: Some(MessageBodyData {
-            attachment_id: None,
-            size: Some(text.len() as u64),
-            data: Some((*text).to_owned()),
         }),
         parts: vec![],
     }
@@ -369,51 +324,8 @@ fn count_messages(conn: &Connection) -> i64 {
     count_rows(conn, "SELECT COUNT(*) FROM messages WHERE account_id = ?1")
 }
 
-fn count_parts(conn: &Connection) -> i64 {
-    count_rows(
-        conn,
-        "SELECT COUNT(*) FROM message_parts mp \
-         JOIN messages m ON mp.message_id = m.id WHERE m.account_id = ?1",
-    )
-}
-
 fn count_labels(conn: &Connection) -> i64 {
     count_rows(conn, "SELECT COUNT(*) FROM labels WHERE account_id = ?1")
-}
-
-fn count_message_by_provider_id(conn: &Connection, provider_message_id: &str) -> i64 {
-    conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE provider_message_id = ?1 AND account_id = ?2",
-        params![provider_message_id, ACCOUNT_ID],
-        |r| r.get(0),
-    )
-    .expect("count query")
-}
-
-fn parts_for(conn: &Connection, provider_message_id: &str) -> Vec<(i64, String, String, bool, Option<String>)> {
-    conn.prepare(
-        "SELECT mp.part_order, mp.mime_type, mp.body, mp.is_attachment, mp.file_name
-         FROM message_parts mp JOIN messages m ON mp.message_id = m.id
-         WHERE m.provider_message_id = ?1 AND m.account_id = ?2
-         ORDER BY mp.part_order",
-    )
-    .expect("prepare")
-    .query_map(params![provider_message_id, ACCOUNT_ID], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-    })
-    .expect("query")
-    .map(|r| r.expect("row"))
-    .collect()
-}
-
-fn read_raw(conn: &Connection, provider_message_id: &str) -> (Option<Vec<u8>>, String, String) {
-    conn.query_row(
-        "SELECT raw, raw_state, parse_status FROM messages \
-         WHERE provider_message_id = ?1 AND account_id = ?2",
-        params![provider_message_id, ACCOUNT_ID],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .expect("message row")
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +429,8 @@ async fn phase_b_persists_cursor_after_each_page() {
     );
     assert_eq!(count_threads(&db.conn), 5);
     assert_eq!(report.threads_indexed, 5);
+    let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
+    assert!(cursor.completed, "the final page must commit the completion flag");
 }
 
 #[tokio::test]
@@ -566,119 +480,39 @@ async fn phase_b_rejects_zero_page_size() {
 }
 
 #[tokio::test]
-async fn phase_c_stores_raw_mime_and_inline_part_bodies() {
+async fn initial_sync_is_metadata_only_and_never_fetches_bodies() {
     let mut db = setup();
     let sink = NullSink;
-    let headers = vec![header("Subject", "Hello there"), header("From", "alice@example.com")];
-    let msg = make_msg("m1", "t1", text_part(headers, "text/plain", "Hello world"));
-    let fake =
-        FakeGmailApi::new().with_profile("history-42", 1).with_thread(thread_with("t1", vec![msg]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync should succeed")
-    };
-    assert_eq!(report.messages_stored, 1);
-
-    let (raw, raw_state, parse_status) = read_raw(&db.conn, "m1");
-    assert_eq!(raw_state, "stored");
-    assert_eq!(parse_status, "parsed");
-    let raw_str = String::from_utf8(raw.expect("raw mime present")).expect("utf8");
-    assert!(raw_str.contains("Hello world"), "raw must contain decoded inline body: {raw_str}");
-    assert!(raw_str.contains("Subject: Hello there"));
-
-    let parts = parts_for(&db.conn, "m1");
-    assert_eq!(parts.len(), 1);
-    let (part_order, mime, body, is_attachment, file_name) = &parts[0];
-    assert_eq!(*part_order, 0);
-    assert_eq!(mime, "text/plain");
-    assert_eq!(body, "Hello world");
-    assert!(!*is_attachment);
-    assert_eq!(file_name.as_deref(), None);
-}
-
-#[tokio::test]
-async fn attachments_stored_metadata_only() {
-    let mut db = setup();
-    let sink = NullSink;
-    let root = MessagePart {
-        part_id: None,
-        mime_type: Some("multipart/mixed".to_owned()),
-        filename: None,
-        headers: vec![header("Subject", "Attachment test"), header("From", "alice@example.com")],
-        body: None,
-        parts: vec![
-            text_part(vec![], "text/plain", "inline text"),
-            attachment_part("application/pdf", "doc.pdf", "att-1"),
-        ],
-    };
-    let msg = make_msg("m1", "t1", root);
-    let fake =
-        FakeGmailApi::new().with_profile("history-42", 1).with_thread(thread_with("t1", vec![msg]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync should succeed")
-    };
-    assert_eq!(report.messages_stored, 1);
-
-    let parts = parts_for(&db.conn, "m1");
-    assert_eq!(parts.len(), 2);
-
-    let attachment = parts.iter().find(|p| p.3).expect("attachment part present");
-    assert_eq!(attachment.1, "application/pdf");
-    assert_eq!(attachment.2, "", "attachment body must be empty (metadata only)");
-    assert_eq!(attachment.4.as_deref(), Some("doc.pdf"));
-
-    let inline = parts.iter().find(|p| !p.3).expect("inline part present");
-    assert_eq!(inline.2, "inline text");
-    assert_eq!(inline.4.as_deref(), None);
-
-    let (raw, _, _) = read_raw(&db.conn, "m1");
-    let raw_str = String::from_utf8(raw.expect("raw mime present")).expect("utf8");
-    assert!(raw_str.contains("doc.pdf"), "attachment filename must appear in raw MIME");
-}
-
-#[tokio::test]
-async fn resume_after_kill_continues_from_persisted_cursor() {
-    let mut db = setup();
-    let sink = NullSink;
+    // The fake stores full message payloads on its threads; metadata-only
+    // initial sync (ADR 0009) must index the threads and stop, never calling
+    // threads.get for bodies.
     let fake = FakeGmailApi::new()
-        .with_profile("history-42", 3)
+        .with_profile("history-42", 2)
         .with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]))
-        .with_thread(thread_with("t2", vec![inline_msg("m2", "t2", "two")]))
-        .with_thread(thread_with("t3", vec![inline_msg("m3", "t3", "three")]))
-        .fail_get_thread("t2");
+        .with_thread(thread_with("t2", vec![inline_msg("m2", "t2", "two")]));
 
-    // Run 1: crash while fetching thread t2 in phase C (t1 already committed).
-    let result = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await
-    };
-    assert!(result.is_err(), "run must fail when get_thread fails");
-    assert_eq!(count_messages(&db.conn), 1, "only t1's message should be committed");
-    let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
-    assert_eq!(cursor.last_thread_id.as_deref(), Some("t1"));
-    assert_eq!(cursor.messages_fetched, 1);
-
-    // Relaunch: phase C resumes from the persisted last_thread_id (t2, t3 remain).
-    fake.clear_failures();
-    let calls_before = fake.get_call_log().len();
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("resume should succeed")
+        sync.run().await.expect("sync should succeed")
     };
 
-    // Resume re-fetches only t2 and t3 — t1 is not re-fetched.
-    let log = fake.get_call_log();
-    assert_eq!(&log[calls_before..], &["t2".to_owned(), "t3".to_owned()]);
+    assert!(fake.get_call_log().is_empty(), "initial sync must never fetch bodies");
+    assert_eq!(report.threads_indexed, 2);
+    assert_eq!(count_threads(&db.conn), 2);
+    assert_eq!(report.messages_stored, 0);
+    assert_eq!(count_messages(&db.conn), 0, "bodies are fetched lazily by incremental sync");
 
-    // Correct fetched counts and no duplicates.
-    assert_eq!(count_messages(&db.conn), 3);
-    assert_eq!(report.messages_stored, 3);
     let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
-    assert_eq!(cursor.messages_fetched, 3);
-    assert_eq!(cursor.last_thread_id.as_deref(), Some("t3"));
+    assert!(cursor.completed, "the final page must commit the completion flag");
+    let progress: String = db
+        .conn
+        .query_row(
+            "SELECT progress_json FROM sync_state WHERE account_id = ?1",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("progress row");
+    assert_eq!(progress, r#"{"phase":"initial","stage":"done"}"#);
 }
 
 #[tokio::test]
@@ -694,11 +528,7 @@ async fn replaying_a_completed_batch_is_idempotent() {
             message_list_visibility: None,
             label_list_visibility: None,
         }])
-        .with_thread(thread_with(
-            "t1",
-            vec![inline_msg("m1", "t1", "one"), inline_msg("m2", "t1", "two")],
-        ))
-        .with_thread(thread_with("t2", vec![inline_msg("m3", "t2", "three")]));
+        .with_thread_ids(&["t1", "t2"]);
 
     // First run: complete sync.
     let report1 = {
@@ -707,9 +537,8 @@ async fn replaying_a_completed_batch_is_idempotent() {
     };
     let threads_1 = count_threads(&db.conn);
     let messages_1 = count_messages(&db.conn);
-    let parts_1 = count_parts(&db.conn);
     let labels_1 = count_labels(&db.conn);
-    assert_eq!(report1.messages_stored, 3);
+    assert_eq!(report1.messages_stored, 0);
     assert_eq!(report1.threads_indexed, 2);
 
     // Force a full replay: reset progress to stage 'a' (phase A recreates a fresh cursor).
@@ -729,236 +558,9 @@ async fn replaying_a_completed_batch_is_idempotent() {
     // Upsert replay must not create duplicates.
     assert_eq!(count_threads(&db.conn), threads_1);
     assert_eq!(count_messages(&db.conn), messages_1);
-    assert_eq!(count_parts(&db.conn), parts_1);
     assert_eq!(count_labels(&db.conn), labels_1);
     assert_eq!(report2.messages_stored, report1.messages_stored);
     assert_eq!(report2.threads_indexed, report1.threads_indexed);
-}
-
-#[tokio::test]
-async fn malformed_message_does_not_abort_sync() {
-    let mut db = setup();
-    let sink = NullSink;
-    // t1 holds a valid message (m1) and a malformed one (m2); t2 holds a valid m3.
-    let m1 = inline_msg("m1", "t1", "valid body");
-    let m2 = make_msg("m2", "t1", malformed_part("@@@not-base64@@@"));
-    let m3 = inline_msg("m3", "t2", "other body");
-    let fake = FakeGmailApi::new()
-        .with_profile("history-42", 2)
-        .with_thread(thread_with("t1", vec![m1, m2]))
-        .with_thread(thread_with("t2", vec![m3]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync must not abort on a malformed message")
-    };
-
-    // m1 and m3 stored; m2 skipped without aborting the sync.
-    assert_eq!(report.messages_stored, 2);
-    assert_eq!(count_messages(&db.conn), 2);
-    assert_eq!(count_message_by_provider_id(&db.conn, "m1"), 1);
-    assert_eq!(count_message_by_provider_id(&db.conn, "m2"), 0, "malformed message must be skipped");
-    assert_eq!(count_message_by_provider_id(&db.conn, "m3"), 1, "later threads must still be processed");
-}
-
-#[tokio::test]
-async fn phase_c_fills_metadata_for_threads_indexed_without_messages() {
-    let mut db = setup();
-    let sink = NullSink;
-    // list_threads returns threads without messages, so phase B indexes t1
-    // with empty metadata; phase C must fill it from the full thread.
-    let first = {
-        let mut m = make_msg("m1", "t1", text_part(vec![], "text/plain", "first body"));
-        m.snippet = Some(String::new());
-        m
-    };
-    let second = {
-        let mut m = make_msg(
-            "m2",
-            "t1",
-            text_part(vec![header("Subject", "Thread subject")], "text/plain", "second body"),
-        );
-        m.snippet = Some("second snippet".to_owned());
-        m.internal_date = Some("1700000009000".to_owned());
-        m
-    };
-    let fake = FakeGmailApi::new()
-        .with_profile("history-42", 1)
-        .with_thread(thread_with("t1", vec![first, second]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync should succeed")
-    };
-    assert_eq!(report.messages_stored, 2);
-
-    let (subject, snippet, latest_date_ms): (String, String, i64) = db
-        .conn
-        .query_row(
-            "SELECT subject, snippet, latest_date_ms FROM threads \
-             WHERE account_id = ?1 AND provider_thread_id = 't1'",
-            params![ACCOUNT_ID],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .expect("thread row");
-    assert_eq!(subject, "Thread subject", "subject must come from the full thread, not messages.first()");
-    assert_eq!(snippet, "second snippet", "snippet must skip empty snippets of earlier messages");
-    assert_eq!(latest_date_ms, 1700000009000);
-}
-
-#[tokio::test]
-async fn inline_cid_image_is_decoded_not_treated_as_attachment() {
-    let mut db = setup();
-    let sink = NullSink;
-    let image_bytes: [u8; 10] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE];
-    let cid_part = MessagePart {
-        part_id: None,
-        mime_type: Some("image/png".to_owned()),
-        filename: None,
-        headers: vec![
-            header("Content-Disposition", "inline"),
-            header("Content-Type", "image/png"),
-        ],
-        body: Some(MessageBodyData {
-            attachment_id: Some("cid-image-1".to_owned()),
-            size: Some(image_bytes.len() as u64),
-            data: Some(STANDARD.encode(image_bytes)),
-        }),
-        parts: vec![],
-    };
-    let root = MessagePart {
-        part_id: None,
-        mime_type: Some("multipart/mixed".to_owned()),
-        filename: None,
-        headers: vec![header("Subject", "CID image")],
-        body: None,
-        parts: vec![cid_part],
-    };
-    let msg = make_msg("m1", "t1", root);
-    let fake =
-        FakeGmailApi::new().with_profile("history-42", 1).with_thread(thread_with("t1", vec![msg]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync should succeed")
-    };
-    assert_eq!(report.messages_stored, 1);
-
-    let parts = parts_for(&db.conn, "m1");
-    assert_eq!(parts.len(), 1);
-    let (part_order, mime, body, is_attachment, file_name) = &parts[0];
-    assert_eq!(*part_order, 0);
-    assert_eq!(mime, "image/png");
-    assert!(!*is_attachment, "inline CID part must not be classified as an attachment");
-    assert_eq!(file_name.as_deref(), None);
-    // Non-UTF-8 inline binary is kept losslessly as base64.
-    assert_eq!(body, &STANDARD.encode(image_bytes));
-}
-
-#[tokio::test]
-async fn text_part_uses_declared_charset() {
-    let mut db = setup();
-    let sink = NullSink;
-    // "café" in ISO-8859-1; 0xE9 alone is not valid UTF-8.
-    let latin1_body: [u8; 4] = [0x63, 0x61, 0x66, 0xE9];
-    let part = MessagePart {
-        part_id: None,
-        mime_type: Some("text/plain".to_owned()),
-        filename: None,
-        headers: vec![header("Content-Type", "text/plain; charset=iso-8859-1")],
-        body: Some(MessageBodyData {
-            attachment_id: None,
-            size: Some(latin1_body.len() as u64),
-            data: Some(STANDARD.encode(latin1_body)),
-        }),
-        parts: vec![],
-    };
-    let msg = make_msg("m1", "t1", part);
-    let fake =
-        FakeGmailApi::new().with_profile("history-42", 1).with_thread(thread_with("t1", vec![msg]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync should succeed")
-    };
-    assert_eq!(report.messages_stored, 1);
-
-    let parts = parts_for(&db.conn, "m1");
-    assert_eq!(parts.len(), 1);
-    assert_eq!(parts[0].2, "café", "body must be decoded with the declared charset");
-}
-
-#[tokio::test]
-async fn invalid_utf8_text_part_is_skipped_without_lossy_mangling() {
-    let mut db = setup();
-    let sink = NullSink;
-    // 0xFF is not valid UTF-8 and no charset is declared, so the message must
-    // be skipped instead of stored with lossy replacement characters.
-    let bad_body: [u8; 3] = [0x68, 0x69, 0xFF];
-    let part = MessagePart {
-        part_id: None,
-        mime_type: Some("text/plain".to_owned()),
-        filename: None,
-        headers: vec![],
-        body: Some(MessageBodyData {
-            attachment_id: None,
-            size: Some(bad_body.len() as u64),
-            data: Some(STANDARD.encode(bad_body)),
-        }),
-        parts: vec![],
-    };
-    let msg = make_msg("m1", "t1", part);
-    let fake =
-        FakeGmailApi::new().with_profile("history-42", 1).with_thread(thread_with("t1", vec![msg]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync must not abort on a malformed message")
-    };
-    assert_eq!(report.messages_stored, 0);
-    assert_eq!(
-        count_message_by_provider_id(&db.conn, "m1"),
-        0,
-        "invalid UTF-8 must not be stored with lossy replacements"
-    );
-}
-
-#[tokio::test]
-async fn base64_inline_body_tolerates_whitespace() {
-    let mut db = setup();
-    let sink = NullSink;
-    let encoded = STANDARD.encode("hello world");
-    let wrapped: String = encoded
-        .as_bytes()
-        .chunks(4)
-        .map(|chunk| std::str::from_utf8(chunk).expect("base64 is ascii").to_owned())
-        .collect::<Vec<String>>()
-        .join("\r\n");
-    let part = MessagePart {
-        part_id: None,
-        mime_type: Some("text/plain".to_owned()),
-        filename: None,
-        headers: vec![],
-        body: Some(MessageBodyData {
-            attachment_id: None,
-            size: Some(11),
-            data: Some(wrapped),
-        }),
-        parts: vec![],
-    };
-    let msg = make_msg("m1", "t1", part);
-    let fake =
-        FakeGmailApi::new().with_profile("history-42", 1).with_thread(thread_with("t1", vec![msg]));
-
-    let report = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
-        sync.run().await.expect("sync should succeed")
-    };
-    assert_eq!(report.messages_stored, 1);
-
-    let parts = parts_for(&db.conn, "m1");
-    assert_eq!(parts.len(), 1);
-    assert_eq!(parts[0].2, "hello world", "base64 line breaks must be tolerated");
 }
 
 #[tokio::test]
@@ -1022,14 +624,13 @@ async fn phase_logs_record_elapsed_ms() {
         sync.run().await.expect("sync should succeed")
     }
     .await;
-    assert_eq!(report.messages_stored, 1);
+    assert_eq!(report.threads_indexed, 1);
     drop(_guard);
 
     let captured = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
     for marker in [
         "initial sync phase A complete",
         "initial sync phase B complete",
-        "initial sync phase C complete",
     ] {
         let line = captured
             .lines()
@@ -1048,16 +649,16 @@ async fn incremental_polling_is_blocked_while_initial_sync_is_incomplete() {
     let sink = NullSink;
     let fake = FakeGmailApi::new()
         .with_profile("history-42", 2)
-        .with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]))
-        .with_thread(thread_with("t2", vec![inline_msg("m2", "t2", "two")]))
-        .fail_get_thread("t2");
+        .with_thread_ids(&["t1", "t2"])
+        .fail_list_on_call(2);
 
-    // Phase A persists history_id; phase C aborts while fetching t2.
+    // Phase A persists history_id; phase B aborts while listing page 2.
     let result = {
-        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
+        let mut sync =
+            InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(1);
         sync.run().await
     };
-    assert!(result.is_err(), "initial sync must fail mid phase C");
+    assert!(result.is_err(), "initial sync must fail mid phase B");
     assert_eq!(read_history_id(&db.conn, ACCOUNT_ID).as_deref(), Some("history-42"));
 
     let outcome = {
@@ -1160,6 +761,15 @@ async fn pre_upgrade_completed_account_heals_missing_completion_flag() {
     );
     let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
     assert!(cursor.completed, "the first run must persist the completion flag");
+    let progress: String = db
+        .conn
+        .query_row(
+            "SELECT progress_json FROM sync_state WHERE account_id = ?1",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("progress row");
+    assert_eq!(progress, r#"{"phase":"initial","stage":"done"}"#);
 
     let outcome = {
         let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);

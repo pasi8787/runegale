@@ -30,7 +30,6 @@ impl From<&ProgressEvent> for SyncProgressPayload {
             phase: match event.phase {
                 InitialPhase::ProfileLabels => "profile_labels",
                 InitialPhase::ThreadIndex => "thread_index",
-                InitialPhase::MessageBodies => "message_bodies",
             },
             fetched: event.fetched,
             total_estimate: event.total_estimate,
