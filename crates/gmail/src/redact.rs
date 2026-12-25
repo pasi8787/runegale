@@ -72,6 +72,9 @@ pub fn scrub_query_secrets(value: &str) -> String {
         scrubbed.push('=');
         scrubbed.push_str(REDACTED);
         copied = value_end;
+        // '=' is not a value terminator, so the loop must not re-examine
+        // equals signs inside the consumed value: they belong to this pair.
+        search_from = value_end;
     }
     scrubbed.push_str(&value[copied..]);
     scrubbed

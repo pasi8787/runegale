@@ -229,6 +229,29 @@ fn scrub_query_secrets_scrubs_sensitive_pair_before_url_query() {
 }
 
 #[test]
+fn scrub_query_secrets_scrubs_sensitive_value_containing_equals() {
+    let scrubbed = scrub_query_secrets("access_token=SECRET=extra");
+    assert_eq!(scrubbed, "access_token=[REDACTED]");
+
+    let scrubbed = scrub_query_secrets("access_token=token=xyz now");
+    assert_eq!(scrubbed, "access_token=[REDACTED] now");
+}
+
+#[test]
+fn scrub_query_secrets_scrubs_chained_sensitive_pairs() {
+    let scrubbed = scrub_query_secrets("access_token=SECRET=code=EXTRA");
+    assert_eq!(scrubbed, "access_token=[REDACTED]");
+
+    let scrubbed = scrub_query_secrets(
+        "code=***&state=ok",
+    );
+    assert!(!scrubbed.contains("SECRET"));
+    assert!(!scrubbed.contains("EXTRA"));
+    assert!(scrubbed.contains("code=[REDACTED]"));
+    assert!(scrubbed.contains("state=ok"));
+}
+
+#[test]
 fn scrub_query_secrets_is_idempotent() {
     let token = runtime_secret("idem-token");
     let once = scrub_query_secrets(&format!("revoked: access_token={token} now"));
