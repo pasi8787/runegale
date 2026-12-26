@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import { t } from "./i18n";
 import type { AccountDto, AccountError } from "./ipc/client";
 import { addGmailAccount, asAccountError, listAccounts } from "./ipc/client";
 import { collectThreadIds, createThreadPrefetch } from "./prefetch";
@@ -93,7 +94,7 @@ export function App() {
             disabled={connecting}
             onClick={handleConnect}
           >
-            {connecting ? "Connecting…" : "Add Gmail account"}
+            {t(connecting ? "common.connecting" : "common.add_gmail_account")}
           </button>
         )}
         <ul data-testid="account-list">

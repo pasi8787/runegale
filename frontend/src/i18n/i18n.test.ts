@@ -14,7 +14,33 @@ interface Violation {
   text: string;
 }
 
-function scanForHardcodedJsxText(files: string[]): Violation[] {
+const COPY_LIKE = /\p{L}{2,}/u;
+
+// Structure and test hooks rather than user-visible copy, so their string
+// values are legitimate (class names, element types, ARIA roles, data-* ids).
+const NON_COPY_ATTRIBUTES = new Set([
+  "className",
+  "class",
+  "id",
+  "key",
+  "name",
+  "type",
+  "role",
+  "lang",
+  "dir",
+  "htmlFor",
+]);
+
+interface Range {
+  start: number;
+  end: number;
+}
+
+function contains(ranges: Range[], start: number, end: number): boolean {
+  return ranges.some((range) => start >= range.start && end <= range.end);
+}
+
+function scanForHardcodedJsxStrings(files: string[]): Violation[] {
   const violations: Violation[] = [];
   for (const file of files) {
     const source = ts.createSourceFile(
@@ -24,16 +50,78 @@ function scanForHardcodedJsxText(files: string[]): Violation[] {
       true,
       ts.ScriptKind.TSX,
     );
+
+    const translationCalls: Range[] = [];
+    const expressionContainers: Range[] = [];
+    const attributeInitialisers: Array<Range & { structural: boolean }> = [];
+
+    const collectContexts = (node: ts.Node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "t"
+      ) {
+        translationCalls.push({ start: node.getStart(source), end: node.end });
+      } else if (ts.isJsxExpression(node)) {
+        expressionContainers.push({
+          start: node.getStart(source),
+          end: node.end,
+        });
+      } else if (ts.isJsxAttribute(node) && node.initializer !== undefined) {
+        const name = node.name.getText(source);
+        attributeInitialisers.push({
+          start: node.initializer.getStart(source),
+          end: node.initializer.end,
+          structural: name.startsWith("data-") || NON_COPY_ATTRIBUTES.has(name),
+        });
+      }
+      node.forEachChild(collectContexts);
+    };
+    collectContexts(source);
+
     const visit = (node: ts.Node) => {
+      let text: string | undefined;
       if (ts.isJsxText(node)) {
-        const text = node.getText(source).trim();
-        if (/\p{L}{2,}/u.test(text)) violations.push({ file, text });
+        text = node.getText(source).trim();
+      } else if (
+        ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node)
+      ) {
+        const start = node.getStart(source);
+        const end = node.end;
+        // Arguments of t() are the sanctioned path for user-visible strings.
+        if (!contains(translationCalls, start, end)) {
+          if (contains(attributeInitialisers, start, end)) {
+            const attribute = attributeInitialisers.find(
+              (range) => start >= range.start && end <= range.end,
+            );
+            if (attribute && !attribute.structural) text = node.text;
+          } else if (contains(expressionContainers, start, end)) {
+            text = node.text;
+          }
+        }
+      }
+      if (text !== undefined && COPY_LIKE.test(text)) {
+        violations.push({ file, text });
       }
       node.forEachChild(visit);
     };
     visit(source);
   }
   return violations;
+}
+
+function withFixtureFile<T>(
+  code: string,
+  run: (fixturePath: string) => T,
+): T {
+  const fixture = join(i18nDir, "__scan_fixture__.tsx");
+  try {
+    writeFileSync(fixture, code);
+    return run(fixture);
+  } finally {
+    rmSync(fixture, { force: true });
+  }
 }
 
 function sourceFilesUnder(dir: string): string[] {
@@ -92,22 +180,34 @@ describe("i18n", () => {
     expect([...I18N_KEYS]).toEqual(catalogKeys());
   });
 
-  it("hardcoded_string_scan_fails_on_jsx_literal", () => {
-    const fixture = join(i18nDir, "__scan_fixture__.tsx");
-    try {
-      writeFileSync(
-        fixture,
-        'export const Fixture = () => <button>Add Gmail account</button>;\n',
-      );
-      const violations = scanForHardcodedJsxText([fixture]);
-      expect(violations).toHaveLength(1);
-      expect(violations[0]?.text).toBe("Add Gmail account");
-    } finally {
-      rmSync(fixture, { force: true });
+  it("every_on_disk_catalog_key_resolves_via_t", () => {
+    for (const key of catalogKeys()) {
+      expect(t(key), key).not.toBe(key);
     }
   });
 
-  it("src_tree_has_no_hardcoded_jsx_text", () => {
-    expect(scanForHardcodedJsxText(sourceFilesUnder(srcDir))).toEqual([]);
+  it("hardcoded_string_scan_catches_text_literals_expressions_and_attributes", () => {
+    const code = [
+      "export const Fixture = ({ connecting }: { connecting: boolean }) => (",
+      "  <div>",
+      '    <button type="button" data-testid="add-gmail-account">Add Gmail account</button>',
+      '    <button title="Sync now">{connecting ? "Connecting…" : "Add Gmail account"}</button>',
+      '    <span>{t("common.unread")}</span>',
+      "  </div>",
+      ");",
+    ].join("\n");
+    const violations = withFixtureFile(code, (fixture) =>
+      scanForHardcodedJsxStrings([fixture]),
+    );
+    expect(violations.map((violation) => violation.text)).toEqual([
+      "Add Gmail account",
+      "Sync now",
+      "Connecting…",
+      "Add Gmail account",
+    ]);
+  });
+
+  it("src_tree_has_no_hardcoded_jsx_strings", () => {
+    expect(scanForHardcodedJsxStrings(sourceFilesUnder(srcDir))).toEqual([]);
   });
 });

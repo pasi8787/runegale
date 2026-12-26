@@ -1,17 +1,23 @@
-import common from "./en/common.json";
-import errors from "./en/errors.json";
-import states from "./en/states.json";
 import type { I18nKey } from "./keys";
 
 type Catalog = Record<string, string>;
 
 export type I18nParams = Record<string, string | number>;
 
-const catalogs: Record<string, Catalog> = {
-  common: common as Catalog,
-  errors: errors as Catalog,
-  states: states as Catalog,
-};
+// Globbed from the same en/*.json source scripts/gen-keys.mjs scans, so a new
+// namespace file can never leave t() silently echoing keys that exist only in
+// the generated union.
+const catalogModules = import.meta.glob("./en/*.json", {
+  eager: true,
+  import: "default",
+});
+
+const catalogs: Record<string, Catalog> = Object.fromEntries(
+  Object.entries(catalogModules).map(([path, catalog]) => [
+    path.slice("./en/".length, -".json".length),
+    catalog as Catalog,
+  ]),
+);
 
 // A key missing from its own namespace is retried here before giving up.
 const FALLBACK_NAMESPACES = ["common"];
