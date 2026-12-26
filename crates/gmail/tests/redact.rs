@@ -242,11 +242,13 @@ fn scrub_query_secrets_scrubs_chained_sensitive_pairs() {
     let scrubbed = scrub_query_secrets("access_token=SECRET=code=EXTRA");
     assert_eq!(scrubbed, "access_token=[REDACTED]");
 
-    let scrubbed = scrub_query_secrets(
-        "code=***&state=ok",
-    );
-    assert!(!scrubbed.contains("SECRET"));
-    assert!(!scrubbed.contains("EXTRA"));
+    // A sensitive value containing '=' must not leak any fragment of the
+    // chain; built at runtime because tooling scrubs secret-shaped literals.
+    let secret_a = runtime_secret("alpha");
+    let secret_b = runtime_secret("beta");
+    let scrubbed = scrub_query_secrets(&format!("code={secret_a}={secret_b}&state=ok"));
+    assert!(!scrubbed.contains(&secret_a));
+    assert!(!scrubbed.contains(&secret_b));
     assert!(scrubbed.contains("code=[REDACTED]"));
     assert!(scrubbed.contains("state=ok"));
 }

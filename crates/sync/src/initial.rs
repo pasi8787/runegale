@@ -4,8 +4,8 @@ use std::time::Instant;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use encoding_rs::Encoding;
-use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use runegale_domain::ApiError;
 use runegale_gmail::api::{
@@ -100,13 +100,30 @@ pub struct InitialCursor {
     pub completed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Stage {
     #[default]
     A,
     B,
     Done,
+}
+
+// Stage "c" predates ADR 0009 step 2, which collapsed the pipeline into A/B;
+// accounts that finished it hold a complete thread index, so it maps to Done
+// instead of restarting the phase A listing.
+impl<'de> Deserialize<'de> for Stage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match String::deserialize(deserializer)?.as_str() {
+            "a" => Ok(Stage::A),
+            "b" => Ok(Stage::B),
+            "done" | "c" => Ok(Stage::Done),
+            other => Err(serde::de::Error::unknown_variant(other, &["a", "b", "done", "c"])),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +490,9 @@ pub(crate) fn store_message(
     let root = match &message.payload {
         Some(p) => p,
         None => {
+            if already_stored(conn, account_id, &message.id)? {
+                return Ok(MessageStoreOutcome::SkippedMalformed);
+            }
             MessageRepo::upsert(
                 conn,
                 &MessageRecord {
@@ -498,6 +518,9 @@ pub(crate) fn store_message(
             // Malformed bodies are never cacheable; persist the message with
             // the no_body terminal state so lazy fetch cannot refetch it
             // forever.
+            if already_stored(conn, account_id, &message.id)? {
+                return Ok(MessageStoreOutcome::SkippedMalformed);
+            }
             MessageRepo::upsert(
                 conn,
                 &MessageRecord {
@@ -549,6 +572,24 @@ pub(crate) fn store_message(
     }
 
     Ok(MessageStoreOutcome::Stored)
+}
+
+/// A replayed batch must not downgrade a cached body: `stored` is terminal
+/// (ADR 0009), so payload-less or malformed replay data keeps the row.
+fn already_stored(
+    conn: &Connection,
+    account_id: &str,
+    provider_message_id: &str,
+) -> Result<bool, SyncError> {
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT raw_state FROM messages WHERE account_id = ?1 AND provider_message_id = ?2",
+            params![account_id, provider_message_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| SyncError::Store(error.into()))?;
+    Ok(state.as_deref() == Some(RawState::Stored.as_str()))
 }
 
 fn build_mime_and_parts(

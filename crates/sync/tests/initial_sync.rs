@@ -780,6 +780,48 @@ async fn pre_upgrade_completed_account_heals_missing_completion_flag() {
 }
 
 #[tokio::test]
+async fn legacy_stage_c_account_resumes_at_done_without_relisting() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2, progress_json = ?3 WHERE account_id = ?4",
+            params![
+                "history-42",
+                r#"{"messages_fetched":3}"#,
+                r#"{"phase":"initial","stage":"c"}"#,
+                ACCOUNT_ID,
+            ],
+        )
+        .expect("seed pre-upgrade state");
+
+    let sink = NullSink;
+    let fake = FakeGmailApi::new().with_profile("history-42", 0);
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink);
+        sync.run().await.expect("resume must succeed")
+    };
+    assert_eq!(report.history_id.as_deref(), Some("history-42"));
+    assert_eq!(
+        fake.list_call_count() + fake.get_call_log().len(),
+        0,
+        "stage 'c' must not restart phase A listing"
+    );
+    let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
+    assert!(
+        cursor.completed,
+        "stage 'c' accounts carry a complete thread index and must be flagged completed"
+    );
+
+    let outcome = {
+        let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
+        poller.tick(NOW).await
+    };
+    assert_eq!(outcome.expect("tick must succeed"), PollOutcome::UpToDate);
+    assert_eq!(fake.history_call_count(), 1, "polling must proceed for stage 'c' accounts");
+}
+
+#[tokio::test]
 async fn null_initial_cursor_blocks_incremental_polling() {
     let mut db = setup();
     SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");

@@ -357,8 +357,18 @@ impl SyncEngine {
             if budget == 0 {
                 break;
             }
-            if self.thread_bodies_cached(account_id, &id).await?.is_some() {
-                continue;
+            match self.thread_bodies_cached(account_id, &id).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        provider_thread_id = %id,
+                        "prefetch stopped; remaining ids deferred to the next scroll"
+                    );
+                    report.error = Some(error);
+                    break;
+                }
             }
             budget -= 1;
             match self
@@ -1067,6 +1077,73 @@ mod tests {
             Some("quota")
         );
         assert_eq!(fake.call_ids(), vec!["thr-3"], "batch must abort after quota");
+    }
+
+    #[tokio::test]
+    async fn prefetch_reports_entries_collected_before_quota_abort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        seed_prefetch_account(&engine, 4).await;
+        let fake = PrefetchFakeApi::default();
+        // The first two fetches succeed; the scripted quota error aborts the third.
+        fake.queue(Ok(Thread { id: "thr-3".to_owned(), history_id: None, messages: vec![] }));
+        fake.queue(Ok(Thread { id: "thr-2".to_owned(), history_id: None, messages: vec![] }));
+        fake.queue(Err(quota_api_error()));
+        let policy = QuotaRetryPolicy {
+            max_attempts: 1,
+            ..QuotaRetryPolicy::default()
+        };
+        let report = engine
+            .prefetch_thread_bodies_with("acct-1", &thread_ids(0..4), &fake, &policy)
+            .await
+            .expect("prefetch reports partial success instead of propagating");
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .map(|entry| entry.provider_thread_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thr-3", "thr-2"],
+            "entries collected before the abort must survive into the report"
+        );
+        assert_eq!(report.error.as_ref().map(|error| error.code()), Some("quota"));
+        assert_eq!(fake.call_ids(), vec!["thr-3", "thr-2", "thr-1"], "batch must abort after quota");
+    }
+
+    #[tokio::test]
+    async fn prefetch_store_error_mid_batch_keeps_partial_report() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        seed_prefetch_account(&engine, 4).await;
+        {
+            let conn = engine.db.lock().await;
+            // A non-integer marker value makes the cached-check read fail for thr-1.
+            conn.execute("UPDATE threads SET bodies_empty = 'corrupt' WHERE id = 'acct-1:thr-1'", [])
+                .expect("corrupt marker");
+        }
+        let fake = PrefetchFakeApi::default();
+        let report = engine
+            .prefetch_thread_bodies_with(
+                "acct-1",
+                &thread_ids(0..4),
+                &fake,
+                &QuotaRetryPolicy::default(),
+            )
+            .await
+            .expect("store error aborts with a partial report instead of discarding it");
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .map(|entry| entry.provider_thread_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thr-3", "thr-2"],
+            "entries collected before a store error must survive into the report"
+        );
+        assert_eq!(report.error.as_ref().map(|error| error.code()), Some("store"));
+        assert_eq!(fake.call_ids(), vec!["thr-3", "thr-2"], "batch must abort on store error");
     }
 
     #[test]

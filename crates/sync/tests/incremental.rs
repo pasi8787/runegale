@@ -1125,6 +1125,60 @@ async fn payload_less_history_message_is_fetched_in_full() {
 }
 
 #[tokio::test]
+async fn payload_less_replay_over_stored_message_keeps_raw() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    let msg = make_msg("m1", "t1", text_part(vec![header("Subject", "Hi")], "text/plain", "body"));
+    seed_message(&mut db, &fake, vec![msg], "h2").await;
+    let (raw_before, state_before, parse_before) = read_raw(&db.conn, "m1");
+    assert_eq!(state_before, "stored");
+
+    // The history batch replays m1 without a payload and the replay fetch
+    // also comes back payload-less; the stored row must survive untouched.
+    let mut record = history_record("h3");
+    record.messages_added.push(added(payload_less_msg("m1", "t1")));
+    fake.queue_history(page(vec![record], "h3"));
+    fake.queue_get_message(Ok(payload_less_msg("m1", "t1")));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let (raw_after, state_after, parse_after) = read_raw(&db.conn, "m1");
+    assert_eq!(raw_after, raw_before, "replay must not wipe the cached raw");
+    assert_eq!(state_after, "stored", "a payload-less replay must not downgrade to no_body");
+    assert_eq!(parse_after, parse_before);
+}
+
+#[tokio::test]
+async fn malformed_replay_over_stored_message_keeps_raw() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 0);
+    seed_initial(&mut db, &fake).await;
+
+    let msg = make_msg("m1", "t1", text_part(vec![header("Subject", "Hi")], "text/plain", "body"));
+    seed_message(&mut db, &fake, vec![msg], "h2").await;
+
+    // The replay fetch returns malformed data; the batch must still commit
+    // and the stored raw body must survive.
+    let mut record = history_record("h3");
+    record.messages_added.push(added(payload_less_msg("m1", "t1")));
+    fake.queue_history(page(vec![record], "h3"));
+    fake.queue_get_message(Ok(make_msg("m1", "t1", malformed_part("@@@not-base64@@@"))));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }));
+
+    let (raw_after, state_after, parse_after) = read_raw(&db.conn, "m1");
+    assert!(raw_after.is_some(), "malformed replay data must not wipe the cached raw");
+    assert_eq!(state_after, "stored");
+    assert_eq!(parse_after, "parsed", "malformed replay data must not mark a stored message failed");
+}
+
+#[tokio::test]
 async fn check_now_all_sweeps_every_account() {
     let mut db = setup();
     let fake = FakeGmailApi::new();

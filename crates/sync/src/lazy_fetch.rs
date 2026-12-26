@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection};
 use runegale_gmail::api::{GmailApi, MessageFormat, Thread};
 use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
+use runegale_store::StoreError;
 
 use crate::initial::{MessageStoreOutcome, SyncError, store_message};
 
@@ -109,10 +110,18 @@ pub fn store_thread_bodies(
         }
     }
     if thread.messages.is_empty() {
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE threads SET bodies_empty = 1 WHERE id = ?1",
             params![format!("{account_id}:{provider_thread_id}")],
         )?;
+        if changed == 0 {
+            // No indexed row exists to hold the marker, and silently
+            // succeeding would refetch this thread on every open; the
+            // non-empty path already fails via the messages foreign key.
+            return Err(SyncError::Store(StoreError::InvalidValue(format!(
+                "thread {account_id}:{provider_thread_id} is not indexed"
+            ))));
+        }
     }
     Ok(thread.messages.len())
 }

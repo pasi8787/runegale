@@ -444,6 +444,32 @@ async fn empty_thread_is_terminal_after_first_fetch() {
 }
 
 #[tokio::test]
+async fn empty_fetch_of_unindexed_thread_surfaces_store_error() {
+    let mut db = setup();
+    // No seed_thread: the thread has no indexed row to hold the marker.
+    let fake = FakeGmailApi::default();
+    fake.with_thread(thread_with(THREAD_ID, vec![]));
+
+    let outcome =
+        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+
+    match outcome {
+        Err(SyncError::Store(_)) => {}
+        other => panic!("expected store error for unindexed thread, got {other:?}"),
+    }
+    assert_eq!(fake.get_thread_call_count(), 1);
+    let markers: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM threads WHERE id = ?1 AND bodies_empty = 1",
+            rusqlite::params![format!("{ACCOUNT_ID}:{THREAD_ID}")],
+            |row| row.get(0),
+        )
+        .expect("count markers");
+    assert_eq!(markers, 0, "no marker row may claim the unindexed thread is resolved");
+}
+
+#[tokio::test]
 async fn quota_error_then_success_retries_and_persists() {
     let mut db = setup();
     seed_thread(&db.conn);
