@@ -484,7 +484,7 @@ pub(crate) fn store_message(
                     date_ms,
                     snippet,
                     raw: None,
-                    raw_state: RawState::Absent,
+                    raw_state: RawState::NoBody,
                     parse_status: ParseStatus::Parsed,
                 },
             )?;
@@ -494,7 +494,27 @@ pub(crate) fn store_message(
 
     let (mime, parts) = match build_mime_and_parts(&headers, root) {
         Ok(v) => v,
-        Err(_) => return Ok(MessageStoreOutcome::SkippedMalformed),
+        Err(_) => {
+            // Malformed bodies are never cacheable; persist the message with
+            // the no_body terminal state so lazy fetch cannot refetch it
+            // forever.
+            MessageRepo::upsert(
+                conn,
+                &MessageRecord {
+                    account_id: account_id.to_string(),
+                    thread_id: thread_row_id,
+                    provider_message_id: message.id.clone(),
+                    subject,
+                    senders,
+                    date_ms,
+                    snippet,
+                    raw: None,
+                    raw_state: RawState::NoBody,
+                    parse_status: ParseStatus::Failed,
+                },
+            )?;
+            return Ok(MessageStoreOutcome::SkippedMalformed);
+        }
     };
 
     let row_id = MessageRepo::upsert(

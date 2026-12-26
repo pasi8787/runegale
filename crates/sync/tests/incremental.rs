@@ -1242,10 +1242,14 @@ async fn malformed_message_does_not_abort_batch() {
         "the batch must commit despite one malformed message, got {outcome:?}"
     );
 
-    // m1 and m3 stored; m2 skipped without aborting the batch.
-    assert_eq!(count_messages(&db.conn), 2);
+    // m1 and m3 store bodies; m2 persists without aborting the batch and
+    // carries the no_body terminal marker so lazy fetch never refetches it.
+    assert_eq!(count_messages(&db.conn), 3);
     assert_eq!(count_message_by_provider_id(&db.conn, "m1"), 1);
-    assert_eq!(count_message_by_provider_id(&db.conn, "m2"), 0, "malformed message must be skipped");
+    assert_eq!(count_message_by_provider_id(&db.conn, "m2"), 1, "malformed message must be persisted as no_body");
+    let (_, m2_raw_state, m2_parse_status) = read_raw(&db.conn, "m2");
+    assert_eq!(m2_raw_state, "no_body");
+    assert_eq!(m2_parse_status, "failed");
     assert_eq!(count_message_by_provider_id(&db.conn, "m3"), 1, "later messages must still be processed");
     assert_eq!(read_history_id(&db.conn).as_deref(), Some("h2"));
 }
@@ -1398,11 +1402,11 @@ async fn invalid_utf8_text_part_is_skipped_without_lossy_mangling() {
 
     let outcome = tick(&fake, &mut db, NOW).await;
     assert!(matches!(outcome, PollOutcome::Applied { .. }), "got {outcome:?}");
-    assert_eq!(
-        count_message_by_provider_id(&db.conn, "m1"),
-        0,
-        "invalid UTF-8 must not be stored with lossy replacements"
-    );
+    assert_eq!(count_message_by_provider_id(&db.conn, "m1"), 1);
+    let (raw, raw_state, parse_status) = read_raw(&db.conn, "m1");
+    assert_eq!(raw, None, "invalid UTF-8 must not be stored with lossy replacements");
+    assert_eq!(raw_state, "no_body");
+    assert_eq!(parse_status, "failed");
 }
 
 #[tokio::test]

@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::Connection;
 use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode};
-use runegale_gmail::api::{TokenProvider, token_provider};
+use runegale_gmail::api::{GmailApi, MessageFormat, Thread, TokenProvider, token_provider};
+use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
 use runegale_gmail::client::GmailClient;
 use runegale_gmail::flow::{ConnectFlow, OpenUrlError};
 use runegale_gmail::oauth::{google_client_id, google_client_secret};
@@ -13,8 +14,8 @@ use runegale_gmail::tokens::{TokenError, TokenStore, system_time_ms};
 use runegale_gmail::vault::CredentialManagerVault;
 use runegale_store::{AccountRepo, open_db};
 use runegale_sync::{
-    AccountStatusEvents, CheckNowEntry, InitialSync, LazyBodyFetch, LazyFetchOutcome, PollOutcome,
-    SyncError, SyncPoller, TauriProgressSink, check_now_all,
+    AccountStatusEvents, CheckNowEntry, InitialSync, LazyFetchOutcome, PollOutcome, SyncError,
+    SyncPoller, TauriProgressSink, cached_thread_bodies, check_now_all, store_thread_bodies,
 };
 use tauri::AppHandle;
 
@@ -117,6 +118,7 @@ pub struct SyncEngine {
     client_id: String,
     client_secret: String,
     running: Mutex<HashSet<String>>,
+    fetch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(PartialEq)]
@@ -140,6 +142,7 @@ impl SyncEngine {
             client_id,
             client_secret,
             running: Mutex::new(HashSet::new()),
+            fetch_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -324,11 +327,63 @@ impl SyncEngine {
             return Err(LazyFetchError::ReauthRequired);
         }
         let api = self.client_for(&account);
-        let mut conn = self.db.lock().await;
-        LazyBodyFetch::new(&api, &mut conn, account_id)
-            .ensure_thread_bodies(provider_thread_id)
-            .await
-            .map_err(LazyFetchError::Sync)
+        self.ensure_thread_bodies(account_id, provider_thread_id, &api).await
+    }
+
+    async fn ensure_thread_bodies<A: GmailApi>(
+        &self,
+        account_id: &str,
+        provider_thread_id: &str,
+        api: &A,
+    ) -> Result<LazyFetchOutcome, LazyFetchError> {
+        if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id).await? {
+            return Ok(outcome);
+        }
+        // The per-thread lock coalesces concurrent opens of the same thread;
+        // the network call and its retry sleeps run with no DB lock held so
+        // background sync keeps working while a thread is loading.
+        let lock = self.thread_fetch_lock(account_id, provider_thread_id);
+        let _guard = lock.lock().await;
+        if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id).await? {
+            return Ok(outcome);
+        }
+        let thread: Thread = with_quota_retry(&QuotaRetryPolicy::default(), || {
+            api.get_thread(provider_thread_id, MessageFormat::Full)
+        })
+        .await
+        .map_err(|error| LazyFetchError::Sync(SyncError::Api(error)))?;
+        let conn = self.db.lock().await;
+        if let Some(outcome) = cached_thread_bodies(&conn, account_id, provider_thread_id)
+            .map_err(LazyFetchError::Sync)?
+            .map(|messages| LazyFetchOutcome::Cached { messages })
+        {
+            return Ok(outcome);
+        }
+        let messages =
+            store_thread_bodies(&conn, account_id, provider_thread_id, &thread)
+                .map_err(LazyFetchError::Sync)?;
+        Ok(LazyFetchOutcome::Fetched { messages })
+    }
+
+    async fn thread_bodies_cached(
+        &self,
+        account_id: &str,
+        provider_thread_id: &str,
+    ) -> Result<Option<LazyFetchOutcome>, LazyFetchError> {
+        let conn = self.db.lock().await;
+        Ok(cached_thread_bodies(&conn, account_id, provider_thread_id)
+            .map_err(LazyFetchError::Sync)?
+            .map(|messages| LazyFetchOutcome::Cached { messages }))
+    }
+
+    fn thread_fetch_lock(
+        &self,
+        account_id: &str,
+        provider_thread_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = format!("{account_id}:{provider_thread_id}");
+        let mut locks = self.fetch_locks.lock().expect("fetch locks lock");
+        locks.entry(key).or_default().clone()
     }
 
     pub async fn check_now(&self, account_id: &str) -> Result<PollOutcome, SyncCheckError> {
@@ -491,10 +546,16 @@ impl LazyFetchError {
             Self::AccountNotFound => "account_not_found",
             Self::ReauthRequired => "reauth_required",
             Self::Store => "store",
-            Self::Sync(error) => match error {
-                SyncError::Api(api_error) if api_error.code() == ApiErrorCode::Quota => "quota",
-                _ => "sync",
-            },
+            Self::Sync(error) => {
+                if is_invalid_grant(error) {
+                    return "reauth_required";
+                }
+                match error {
+                    SyncError::Api(api_error) if api_error.code() == ApiErrorCode::Quota => "quota",
+                    SyncError::Store(_) | SyncError::Sql(_) => "store",
+                    _ => "sync",
+                }
+            }
         }
     }
 }
@@ -522,6 +583,137 @@ impl std::error::Error for LazyFetchError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runegale_domain::Provider;
+    use runegale_gmail::api::{HistoryPage, Label, MessagePage, Message, Profile, ThreadPage};
+    use runegale_store::{ThreadRecord, ThreadRepo};
+
+    fn api_error(code: ApiErrorCode) -> SyncError {
+        SyncError::Api(ApiError::new(code, BTreeMap::new()))
+    }
+
+    #[test]
+    fn lazy_fetch_error_code_maps_sync_errors_to_ipc_strings() {
+        assert_eq!(LazyFetchError::Sync(api_error(ApiErrorCode::InvalidGrant)).code(), "reauth_required");
+        assert_eq!(LazyFetchError::Sync(api_error(ApiErrorCode::Quota)).code(), "quota");
+        assert_eq!(LazyFetchError::Sync(api_error(ApiErrorCode::Network)).code(), "sync");
+        assert_eq!(
+            LazyFetchError::Sync(SyncError::Store(runegale_store::StoreError::InvalidValue(
+                "bad".to_owned()
+            )))
+            .code(),
+            "store"
+        );
+        assert_eq!(
+            LazyFetchError::Sync(SyncError::Sql(rusqlite::Error::QueryReturnedNoRows)).code(),
+            "store"
+        );
+        assert_eq!(LazyFetchError::AccountNotFound.code(), "account_not_found");
+        assert_eq!(LazyFetchError::ReauthRequired.code(), "reauth_required");
+        assert_eq!(LazyFetchError::Store.code(), "store");
+    }
+
+    #[derive(Default)]
+    struct SlowFakeApi {
+        calls: std::sync::Mutex<usize>,
+    }
+
+    impl GmailApi for SlowFakeApi {
+        async fn profile(&self) -> Result<Profile, ApiError> {
+            unreachable!("profile is not used")
+        }
+
+        async fn list_labels(&self) -> Result<Vec<Label>, ApiError> {
+            unreachable!("labels are not used")
+        }
+
+        async fn list_threads(
+            &self,
+            _query: &str,
+            _page_token: Option<&str>,
+            _page_size: u32,
+        ) -> Result<ThreadPage, ApiError> {
+            unreachable!("thread list is not used")
+        }
+
+        async fn get_thread(
+            &self,
+            id: &str,
+            _format: MessageFormat,
+        ) -> Result<Thread, ApiError> {
+            *self.calls.lock().expect("calls lock") += 1;
+            // Long enough that a concurrent open reaches the coalescing
+            // lock while the first fetch is still in flight.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(Thread { id: (*id).to_owned(), history_id: None, messages: vec![] })
+        }
+
+        async fn list_messages(
+            &self,
+            _query: &str,
+            _page_token: Option<&str>,
+        ) -> Result<MessagePage, ApiError> {
+            unreachable!("message list is not used")
+        }
+
+        async fn get_message(
+            &self,
+            _id: &str,
+            _format: MessageFormat,
+        ) -> Result<Message, ApiError> {
+            unreachable!("message get is not used")
+        }
+
+        async fn list_history(
+            &self,
+            _start_history_id: &str,
+            _page_token: Option<&str>,
+        ) -> Result<HistoryPage, ApiError> {
+            unreachable!("history is not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_opens_of_one_thread_fetch_only_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        {
+            let conn = engine.db.lock().await;
+            AccountRepo::upsert(
+                &conn,
+                &Account {
+                    id: "acct-1".to_owned(),
+                    provider: Provider::Gmail,
+                    email: "user@example.com".to_owned(),
+                    display_name: "User".to_owned(),
+                    status: AccountStatus::Connected,
+                },
+            )
+            .expect("seed account");
+            ThreadRepo::upsert(
+                &conn,
+                &ThreadRecord {
+                    id: "acct-1:thr-1".to_owned(),
+                    account_id: "acct-1".to_owned(),
+                    provider_thread_id: "thr-1".to_owned(),
+                    subject: "Subject".to_owned(),
+                    snippet: String::new(),
+                    latest_date_ms: 0,
+                },
+            )
+            .expect("seed thread");
+        }
+        let fake = SlowFakeApi::default();
+        let (first, second) = tokio::join!(
+            engine.ensure_thread_bodies("acct-1", "thr-1", &fake),
+            engine.ensure_thread_bodies("acct-1", "thr-1", &fake),
+        );
+        let outcomes = [first.expect("first open"), second.expect("second open")];
+        let fetched =
+            outcomes.iter().filter(|o| matches!(o, LazyFetchOutcome::Fetched { .. })).count();
+        assert_eq!(fetched, 1, "concurrent opens must coalesce into one fetch");
+        assert_eq!(*fake.calls.lock().expect("calls lock"), 1);
+    }
 
     #[test]
     fn initial_retry_delay_doubles_and_caps() {

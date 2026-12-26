@@ -193,6 +193,41 @@ fn thread_with(id: &str, messages: Vec<Message>) -> Thread {
     Thread { id: (*id).to_owned(), history_id: None, messages }
 }
 
+fn malformed_msg(id: &str) -> Message {
+    Message {
+        id: (*id).to_owned(),
+        thread_id: (*THREAD_ID).to_owned(),
+        snippet: Some("broken".to_owned()),
+        history_id: None,
+        label_ids: vec![],
+        internal_date: Some("1700000000000".to_owned()),
+        payload: Some(MessagePart {
+            part_id: None,
+            mime_type: Some("text/plain".to_owned()),
+            filename: None,
+            headers: vec![header("Subject", "Broken")],
+            body: Some(MessageBodyData {
+                attachment_id: None,
+                size: Some(3),
+                data: Some("@@@not-base64@@@".to_owned()),
+            }),
+            parts: vec![],
+        }),
+    }
+}
+
+fn payload_less_msg(id: &str) -> Message {
+    Message {
+        id: (*id).to_owned(),
+        thread_id: (*THREAD_ID).to_owned(),
+        snippet: Some("no payload".to_owned()),
+        history_id: None,
+        label_ids: vec![],
+        internal_date: Some("1700000000000".to_owned()),
+        payload: None,
+    }
+}
+
 fn seed_thread(conn: &Connection) {
     ThreadRepo::upsert(
         conn,
@@ -221,7 +256,7 @@ fn seed_cached_message(conn: &Connection, provider_message_id: &str, raw_state: 
             snippet: "snippet".to_owned(),
             raw: match raw_state {
                 RawState::Stored => Some(b"cached body".to_vec()),
-                RawState::Absent => None,
+                RawState::Absent | RawState::NoBody => None,
             },
             raw_state,
             parse_status: ParseStatus::Pending,
@@ -353,6 +388,59 @@ async fn quota_exhaustion_surfaces_the_api_error() {
         other => panic!("expected quota error, got {other:?}"),
     }
     assert_eq!(fake.get_thread_call_count(), 3);
+}
+
+#[tokio::test]
+async fn malformed_only_thread_is_terminal_after_first_fetch() {
+    let mut db = setup();
+    seed_thread(&db.conn);
+    let fake = FakeGmailApi::default();
+    fake.with_thread(thread_with(THREAD_ID, vec![malformed_msg("msg-bad")]));
+
+    let first =
+        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    assert_eq!(first.expect("first open"), LazyFetchOutcome::Fetched { messages: 1 });
+    assert_eq!(raw_state(&db.conn, "msg-bad"), "no_body");
+
+    let second =
+        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    assert_eq!(second.expect("second open"), LazyFetchOutcome::Cached { messages: 1 });
+    assert_eq!(fake.get_thread_call_count(), 1);
+}
+
+#[tokio::test]
+async fn payload_less_message_is_terminal_after_first_fetch() {
+    let mut db = setup();
+    seed_thread(&db.conn);
+    let fake = FakeGmailApi::default();
+    fake.with_thread(thread_with(THREAD_ID, vec![payload_less_msg("msg-empty")]));
+
+    let first =
+        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    assert_eq!(first.expect("first open"), LazyFetchOutcome::Fetched { messages: 1 });
+    assert_eq!(raw_state(&db.conn, "msg-empty"), "no_body");
+
+    let second =
+        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    assert_eq!(second.expect("second open"), LazyFetchOutcome::Cached { messages: 1 });
+    assert_eq!(fake.get_thread_call_count(), 1);
+}
+
+#[tokio::test]
+async fn empty_thread_is_terminal_after_first_fetch() {
+    let mut db = setup();
+    seed_thread(&db.conn);
+    let fake = FakeGmailApi::default();
+    fake.with_thread(thread_with(THREAD_ID, vec![]));
+
+    let first =
+        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    assert_eq!(first.expect("first open"), LazyFetchOutcome::Fetched { messages: 0 });
+
+    let second =
+        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    assert_eq!(second.expect("second open"), LazyFetchOutcome::Cached { messages: 0 });
+    assert_eq!(fake.get_thread_call_count(), 1);
 }
 
 #[tokio::test]

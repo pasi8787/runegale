@@ -235,7 +235,7 @@ fn opening_twice_is_idempotent() {
                 row.get(0)
             })
             .expect("count migrations");
-        assert_eq!(applied, 2, "each migration must run exactly once");
+        assert_eq!(applied, 3, "each migration must run exactly once");
         let accounts: i64 = conn
             .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
             .expect("count accounts");
