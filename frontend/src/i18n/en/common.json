@@ -6,5 +6,6 @@
   "thread_row_subject": "Subject: {subject}",
   "thread_row_snippet": "{snippet}",
   "thread_row_time": "{time}",
+  "retry": "Retry",
   "unread": "Unread"
 }

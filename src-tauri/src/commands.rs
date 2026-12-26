@@ -203,21 +203,31 @@ pub fn threads_list(
     cursor: Option<ThreadsListCursorArg>,
     limit: Option<u32>,
 ) -> Result<ThreadsListPageDto, ThreadsListError> {
+    let page_limit = i64::from(limit.unwrap_or(THREADS_LIST_PAGE_SIZE));
     let page_cursor = cursor.map(|cursor| PageCursor {
         latest_date_ms: cursor.latest_date_ms,
         thread_id: cursor.thread_id,
     });
-    let items = ThreadRepo::list_items(
+    // Probe one row past the page: an extra row proves another page follows,
+    // so a full or short final page stops advertising a cursor that would
+    // only ever return an empty page.
+    let mut items = ThreadRepo::list_items(
         &state.db().lock().expect("db lock"),
         &account_id,
         location.as_deref(),
-        i64::from(limit.unwrap_or(THREADS_LIST_PAGE_SIZE)),
+        page_limit + 1,
         page_cursor.as_ref(),
     )?;
-    let next_cursor = items.last().map(|item| ThreadsListCursorArg {
-        latest_date_ms: item.latest_date_ms,
-        thread_id: item.id.clone(),
-    });
+    let has_more = items.len() as i64 > page_limit;
+    items.truncate(page_limit.max(0) as usize);
+    let next_cursor = if has_more {
+        items.last().map(|item| ThreadsListCursorArg {
+            latest_date_ms: item.latest_date_ms,
+            thread_id: item.id.clone(),
+        })
+    } else {
+        None
+    };
     Ok(ThreadsListPageDto {
         items: items.iter().map(ThreadListItemDto::from).collect(),
         next_cursor,

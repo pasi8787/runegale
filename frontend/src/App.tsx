@@ -46,6 +46,10 @@ export function App() {
   );
   const loadingMoreRef = useRef(false);
   const threadListRef = useRef<HTMLDivElement>(null);
+  // Bumped by every initial fetch and every account change; an in-flight
+  // page whose token went stale belongs to a superseded request or account
+  // and must not touch state.
+  const pageRequestRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -97,33 +101,38 @@ export function App() {
     [activeAccountId],
   );
 
-  useEffect(() => {
-    if (activeAccountId === undefined) {
-      setThreads([]);
-      setNextCursor(null);
-      setSelectedThreadId(null);
-      return;
-    }
-    let cancelled = false;
+  const fetchInitialPage = useCallback((accountId: string) => {
+    const token = ++pageRequestRef.current;
     setThreadsLoading(true);
-    listThreads(activeAccountId, null)
+    setThreadsError(null);
+    listThreads(accountId, null)
       .then((page) => {
-        if (cancelled) return;
+        if (token !== pageRequestRef.current) return;
         setThreads(page.items);
         setNextCursor(page.next_cursor);
-        setThreadsError(null);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (token !== pageRequestRef.current) return;
         setThreadsError(asAccountError(err));
       })
       .finally(() => {
-        if (!cancelled) setThreadsLoading(false);
+        if (token === pageRequestRef.current) setThreadsLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeAccountId]);
+  }, []);
+
+  useEffect(() => {
+    if (activeAccountId === undefined) {
+      // Invalidate any in-flight page and drop the previous account's state,
+      // including a stale fetch error.
+      pageRequestRef.current += 1;
+      setThreads([]);
+      setNextCursor(null);
+      setSelectedThreadId(null);
+      setThreadsError(null);
+      return;
+    }
+    fetchInitialPage(activeAccountId);
+  }, [activeAccountId, fetchInitialPage]);
 
   const loadMoreThreads = useCallback(() => {
     const container = threadListRef.current;
@@ -141,12 +150,17 @@ export function App() {
       container.scrollHeight - THREAD_PAGE_END_THRESHOLD_PX;
     if (!nearEnd) return;
     loadingMoreRef.current = true;
+    const token = pageRequestRef.current;
     listThreads(activeAccountId, null, nextCursor)
       .then((page) => {
+        if (token !== pageRequestRef.current) return;
         setThreads((prev) => [...prev, ...page.items]);
         setNextCursor(page.next_cursor);
       })
-      .catch(() => {})
+      .catch((err: unknown) => {
+        if (token !== pageRequestRef.current) return;
+        setThreadsError(asAccountError(err));
+      })
       .finally(() => {
         loadingMoreRef.current = false;
       });
@@ -194,12 +208,22 @@ export function App() {
       <section data-testid="thread-list" style={paneStyle}>
         {threadsError && (
           <p data-testid="thread-list-error" role="alert">
-            {threadsError.code}: {threadsError.message}
+            {threadsError.code}: {threadsError.message}{" "}
+            <button
+              type="button"
+              data-testid="thread-list-retry"
+              onClick={() => {
+                if (activeAccountId !== undefined) fetchInitialPage(activeAccountId);
+              }}
+            >
+              {t("common.retry")}
+            </button>
           </p>
         )}
         <ThreadList
           items={threads}
           loading={threadsLoading}
+          failed={threadsError !== null}
           selectedThreadId={selectedThreadId}
           onSelectThread={setSelectedThreadId}
           onScroll={handleThreadScroll}

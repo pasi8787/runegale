@@ -3,6 +3,7 @@
 export type I18nKey =
   | "common.add_gmail_account"
   | "common.connecting"
+  | "common.retry"
   | "common.sidebar"
   | "common.thread_row_sender"
   | "common.thread_row_snippet"
@@ -20,6 +21,7 @@ export type I18nKey =
 export const I18N_KEYS: readonly I18nKey[] = [
   "common.add_gmail_account",
   "common.connecting",
+  "common.retry",
   "common.sidebar",
   "common.thread_row_sender",
   "common.thread_row_snippet",

@@ -39,6 +39,7 @@ function makeItem(
 interface HarnessProps {
   items: ThreadListItem[];
   loading?: boolean;
+  failed?: boolean;
   selectedThreadId?: string | null;
   onSelectThread?: (providerThreadId: string) => void;
 }
@@ -46,6 +47,7 @@ interface HarnessProps {
 function Harness({
   items,
   loading = false,
+  failed = false,
   selectedThreadId = null,
   onSelectThread = () => {},
 }: HarnessProps) {
@@ -54,6 +56,7 @@ function Harness({
     <ThreadList
       items={items}
       loading={loading}
+      failed={failed}
       selectedThreadId={selectedThreadId}
       onSelectThread={onSelectThread}
       scrollRef={scrollRef}
@@ -161,6 +164,14 @@ describe("ThreadList", () => {
       expect(screen.getAllByTestId("thread-row").length).toBeGreaterThan(0),
     );
     expect(screen.getAllByTestId("thread-row").length).toBeLessThan(100);
+  });
+
+  it("failed_fetch_suppresses_the_empty_location_state", async () => {
+    render(<Harness items={[]} failed />);
+    await waitFor(() =>
+      expect(screen.queryByTestId("empty-location")).toBeNull(),
+    );
+    expect(screen.queryByTestId("thread-row")).toBeNull();
   });
 
   it("loading_state_shows_loading_copy_before_items_arrive", async () => {

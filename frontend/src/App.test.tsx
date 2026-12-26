@@ -40,6 +40,7 @@ import {
   addGmailAccount,
   listAccounts,
   listThreads,
+  prefetchThreadBodies,
 } from "./ipc/client";
 import { App } from "./App";
 
@@ -51,6 +52,21 @@ const account = {
   status: "connected" as const,
 };
 
+const threadItem = {
+  id: "thr-1",
+  provider_thread_id: "prov-1",
+  subject: "Hello there",
+  snippet: "First lines…",
+  senders: ["sender@example.com"],
+  latest_date_ms: 1_700_000_000_000,
+  unread_count: 1,
+};
+
+const threadsStoreError = {
+  code: "threads_list_store_failed",
+  message: "thread list could not be read from local storage",
+};
+
 describe("App", () => {
   afterEach(cleanup);
 
@@ -58,8 +74,13 @@ describe("App", () => {
     vi.mocked(listAccounts).mockReset();
     vi.mocked(addGmailAccount).mockReset();
     vi.mocked(listThreads).mockReset();
+    vi.mocked(prefetchThreadBodies).mockReset();
     vi.mocked(listAccounts).mockResolvedValue([]);
     vi.mocked(listThreads).mockResolvedValue({ items: [], next_cursor: null });
+    vi.mocked(prefetchThreadBodies).mockResolvedValue({
+      entries: [],
+      error: null,
+    });
   });
 
   it("renders_three_pane_skeleton", async () => {
@@ -94,23 +115,62 @@ describe("App", () => {
   it("active_account_loads_thread_rows_into_the_middle_pane", async () => {
     vi.mocked(listAccounts).mockResolvedValue([account]);
     vi.mocked(listThreads).mockResolvedValue({
-      items: [
-        {
-          id: "thr-1",
-          provider_thread_id: "prov-1",
-          subject: "Hello there",
-          snippet: "First lines…",
-          senders: ["sender@example.com"],
-          latest_date_ms: 1_700_000_000_000,
-          unread_count: 1,
-        },
-      ],
+      items: [threadItem],
       next_cursor: null,
     });
     render(<App />);
     const row = await screen.findByTestId("thread-row");
     expect(row.dataset.threadId).toBe("prov-1");
     expect(listThreads).toHaveBeenCalledWith(account.id, null);
+  });
+
+  it("initial_fetch_failure_shows_error_and_never_the_empty_state", async () => {
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads).mockRejectedValue(threadsStoreError);
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-list-error").textContent).toContain(
+        threadsStoreError.code,
+      ),
+    );
+    expect(screen.queryByTestId("empty-location")).toBeNull();
+    expect(screen.queryByTestId("thread-row")).toBeNull();
+  });
+
+  it("retry_button_reloads_threads_and_clears_the_error", async () => {
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads)
+      .mockRejectedValueOnce(threadsStoreError)
+      .mockResolvedValueOnce({ items: [threadItem], next_cursor: null });
+    render(<App />);
+    fireEvent.click(await screen.findByTestId("thread-list-retry"));
+    const row = await screen.findByTestId("thread-row");
+    expect(row.dataset.threadId).toBe("prov-1");
+    expect(screen.queryByTestId("thread-list-error")).toBeNull();
+    expect(listThreads).toHaveBeenCalledTimes(2);
+  });
+
+  it("load_more_failure_surfaces_an_error_with_retry_instead_of_being_swallowed", async () => {
+    const cursor = {
+      latest_date_ms: threadItem.latest_date_ms,
+      thread_id: threadItem.id,
+    };
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads)
+      .mockResolvedValueOnce({ items: [threadItem], next_cursor: cursor })
+      .mockRejectedValueOnce(threadsStoreError);
+    render(<App />);
+    await screen.findByTestId("thread-row");
+    fireEvent.scroll(screen.getByTestId("thread-list-scroll"));
+    await waitFor(() =>
+      expect(listThreads).toHaveBeenLastCalledWith(account.id, null, cursor),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-list-error").textContent).toContain(
+        threadsStoreError.code,
+      ),
+    );
+    expect(screen.getByTestId("thread-list-retry")).toBeTruthy();
   });
 
   it("connect_failure_shows_error_code_without_crashing", async () => {

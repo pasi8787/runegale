@@ -29,6 +29,8 @@ export function formatThreadTime(latestDateMs: number): string {
 export interface ThreadListProps {
   items: ThreadListItem[];
   loading: boolean;
+  // A failed fetch must never present as an empty location.
+  failed?: boolean;
   selectedThreadId: string | null;
   onSelectThread: (providerThreadId: string) => void;
   onScroll?: () => void;
@@ -38,6 +40,7 @@ export interface ThreadListProps {
 export function ThreadList({
   items,
   loading,
+  failed = false,
   selectedThreadId,
   onSelectThread,
   onScroll,
@@ -61,7 +64,7 @@ export function ThreadList({
   if (items.length === 0) {
     return (
       <div ref={scrollRef} style={scrollerStyle}>
-        <EmptyLocation />
+        {failed ? null : <EmptyLocation />}
       </div>
     );
   }
