@@ -1,0 +1,10 @@
+{
+  "add_gmail_account": "Add Gmail account",
+  "connecting": "Connecting…",
+  "sidebar": "Sidebar",
+  "thread_row_sender": "From: {senders}",
+  "thread_row_subject": "Subject: {subject}",
+  "thread_row_snippet": "{snippet}",
+  "thread_row_time": "{time}",
+  "unread": "Unread"
+}
