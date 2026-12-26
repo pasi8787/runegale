@@ -64,5 +64,5 @@ export function asAccountError(error: unknown): AccountError {
       return { code, message };
     }
   }
-  return { code: "unknown", message: String(error) };
+  return { code: "unknown_error", message: String(error) };
 }

@@ -14,7 +14,7 @@ const catalogModules = import.meta.glob("./en/*.json", {
 
 const catalogs: Record<string, Catalog> = Object.fromEntries(
   Object.entries(catalogModules).map(([path, catalog]) => [
-    path.slice("./en/".length, -".json".length),
+    path.slice("./en/".length).replace(/\.json$/, ""),
     catalog as Catalog,
   ]),
 );

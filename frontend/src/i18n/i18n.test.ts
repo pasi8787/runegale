@@ -31,14 +31,47 @@ const NON_COPY_ATTRIBUTES = new Set([
   "htmlFor",
 ]);
 
-// Structural exceptions for hoisted (non-JSX) string constants: i18n keys
-// handed to t() (namespace.leaf shape), file globs/paths, and
-// identifier-shaped slugs (test ids, element ids) are plumbing, not copy.
-const HOISTED_PLUMBING_PATTERNS = [
+// Plumbing text that stays legitimate as a plain literal anywhere: i18n keys
+// (namespace.leaf shape), multi-segment identifier slugs (test ids, element
+// ids, IPC command names), and file paths/globs. Single words are deliberately
+// not exempt — they are the shape user-visible copy takes.
+const PLUMBING_TEXT_PATTERNS = [
   /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/,
+  /^[a-z0-9]+(?:-[a-z0-9]+)+$/,
+  /^[a-z0-9]+(?:_[a-z0-9]+)+$/,
   /[*\\/]/,
-  /^[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$/,
 ];
+
+const IDENTIFIER_SHAPE = /^[A-Za-z][A-Za-z0-9]*$/;
+
+// Machine-identifier call arguments, not copy: DOM structure queries,
+// import.meta build directives, and Error constructors.
+const DOM_QUERY_METHODS = new Set([
+  "getElementById",
+  "getElementsByClassName",
+  "getElementsByTagName",
+  "querySelector",
+  "querySelectorAll",
+  "matches",
+  "closest",
+]);
+
+const ERROR_CONSTRUCTOR = /^(?:[A-Za-z][A-Za-z0-9]*)?Error$/;
+
+const DISCRIMINATOR_OPERATORS = new Set([
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.InKeyword,
+]);
+
+type StringLike =
+  | ts.StringLiteral
+  | ts.NoSubstitutionTemplateLiteral
+  | ts.TemplateHead
+  | ts.TemplateMiddle
+  | ts.TemplateTail;
 
 interface Range {
   start: number;
@@ -49,22 +82,138 @@ function contains(ranges: Range[], start: number, end: number): boolean {
   return ranges.some((range) => start >= range.start && end <= range.end);
 }
 
-function isHoistedDeclarationLiteral(node: ts.Node): boolean {
+function isTemplatePart(node: ts.Node): boolean {
+  return (
+    ts.isTemplateHead(node) ||
+    ts.isTemplateMiddle(node) ||
+    ts.isTemplateTail(node)
+  );
+}
+
+function isStringLike(node: ts.Node): node is StringLike {
+  return (
+    ts.isStringLiteral(node) ||
+    ts.isNoSubstitutionTemplateLiteral(node) ||
+    isTemplatePart(node)
+  );
+}
+
+function calleeName(expression: ts.Expression): string | undefined {
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
+  return undefined;
+}
+
+function isImportMetaCall(node: ts.CallExpression): boolean {
+  let current: ts.Expression = node.expression;
+  while (ts.isPropertyAccessExpression(current)) current = current.expression;
+  return current.kind === ts.SyntaxKind.MetaProperty;
+}
+
+function isModuleSpecifier(node: ts.Node): boolean {
   const parent = node.parent;
-  if (parent === undefined) return false;
-  if (ts.isVariableDeclaration(parent)) return parent.initializer === node;
-  if (ts.isTemplateExpression(parent)) {
-    const grandparent = parent.parent;
-    return (
-      grandparent !== undefined &&
-      ts.isVariableDeclaration(grandparent) &&
-      grandparent.initializer === parent
-    );
+  return (
+    (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent)) &&
+    parent.moduleSpecifier === node
+  );
+}
+
+function inTypePosition(node: ts.Node): boolean {
+  for (
+    let current = node.parent;
+    current !== undefined;
+    current = current.parent
+  ) {
+    if (ts.isTypeNode(current)) return true;
   }
   return false;
 }
 
-function scanForHardcodedJsxStrings(files: string[]): Violation[] {
+// Discriminant comparisons (`status === "error"`, `"code" in error`) match
+// machine values, not copy.
+function isDiscriminatorOperand(node: ts.Node): boolean {
+  return (
+    ts.isBinaryExpression(node.parent) &&
+    DISCRIMINATOR_OPERATORS.has(node.parent.operatorToken.kind)
+  );
+}
+
+// CSS plumbing: string values inside object literals held by *Style/*Styles
+// declarations (grid templates, lengths) are structure, not copy.
+function isStyleObjectValue(node: ts.Node): boolean {
+  let current = node.parent;
+  while (current !== undefined) {
+    if (
+      ts.isPropertyAssignment(current) ||
+      ts.isObjectLiteralExpression(current) ||
+      ts.isArrayLiteralExpression(current) ||
+      ts.isTemplateExpression(current) ||
+      isTemplatePart(current)
+    ) {
+      current = current.parent;
+    } else if (ts.isVariableDeclaration(current)) {
+      return (
+        ts.isIdentifier(current.name) &&
+        /Style$|Styles$/.test(current.name.text)
+      );
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Identifier-shaped values are exempt only when the enclosing declaration,
+// property, or parameter name signals a test id ("testId", "account_id"), so
+// hoisted single words like `const EMPTY_INBOX = "Inbox"` stay visible.
+function enclosingDeclarationName(node: ts.Node): string | undefined {
+  let current = node.parent;
+  while (current !== undefined) {
+    if (ts.isVariableDeclaration(current)) {
+      return ts.isIdentifier(current.name) ? current.name.text : undefined;
+    }
+    if (ts.isPropertyAssignment(current)) {
+      if (ts.isIdentifier(current.name)) return current.name.text;
+      if (ts.isStringLiteral(current.name)) return current.name.text;
+      return undefined;
+    }
+    if (ts.isParameter(current)) {
+      return ts.isIdentifier(current.name) ? current.name.text : undefined;
+    }
+    current = current.parent;
+  }
+  return undefined;
+}
+
+function signalsTestId(name: string | undefined): boolean {
+  if (name === undefined) return false;
+  const words = name.split(/(?<=[a-z0-9])(?=[A-Z])|_/).filter(Boolean);
+  const last = words[words.length - 1]?.toLowerCase();
+  return last === "id" || last === "ids";
+}
+
+function catalogNamespaces(): Set<string> {
+  return new Set(
+    readdirSync(join(i18nDir, "en"))
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => name.slice(0, -".json".length)),
+  );
+}
+
+function isPlumbingText(node: StringLike): boolean {
+  if (
+    PLUMBING_TEXT_PATTERNS.some((pattern) => pattern.test(node.text)) ||
+    catalogNamespaces().has(node.text)
+  ) {
+    return true;
+  }
+  return (
+    IDENTIFIER_SHAPE.test(node.text) &&
+    signalsTestId(enclosingDeclarationName(node))
+  );
+}
+
+function scanForHardcodedStrings(files: string[]): Violation[] {
   const violations: Violation[] = [];
   for (const file of files) {
     const source = ts.createSourceFile(
@@ -72,25 +221,31 @@ function scanForHardcodedJsxStrings(files: string[]): Violation[] {
       readFileSync(file, "utf8"),
       ts.ScriptTarget.Latest,
       true,
-      ts.ScriptKind.TSX,
+      /\.jsx$|\.tsx$/.test(file) ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
 
     const translationCalls: Range[] = [];
-    const expressionContainers: Range[] = [];
+    const plumbingCalls: Range[] = [];
     const attributeInitialisers: Array<Range & { structural: boolean }> = [];
 
     const collectContexts = (node: ts.Node) => {
-      if (
-        ts.isCallExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === "t"
-      ) {
-        translationCalls.push({ start: node.getStart(source), end: node.end });
-      } else if (ts.isJsxExpression(node)) {
-        expressionContainers.push({
-          start: node.getStart(source),
-          end: node.end,
-        });
+      if (ts.isCallExpression(node)) {
+        const range = { start: node.getStart(source), end: node.end };
+        if (ts.isIdentifier(node.expression) && node.expression.text === "t") {
+          translationCalls.push(range);
+        } else if (
+          isImportMetaCall(node) ||
+          DOM_QUERY_METHODS.has(calleeName(node.expression) ?? "")
+        ) {
+          plumbingCalls.push(range);
+        }
+      } else if (ts.isNewExpression(node)) {
+        const name = ts.isIdentifier(node.expression)
+          ? node.expression.text
+          : undefined;
+        if (name !== undefined && ERROR_CONSTRUCTOR.test(name)) {
+          plumbingCalls.push({ start: node.getStart(source), end: node.end });
+        }
       } else if (ts.isJsxAttribute(node) && node.initializer !== undefined) {
         const name = node.name.getText(source);
         attributeInitialisers.push({
@@ -107,38 +262,22 @@ function scanForHardcodedJsxStrings(files: string[]): Violation[] {
       let text: string | undefined;
       if (ts.isJsxText(node)) {
         text = node.getText(source).trim();
-      } else if (
-        ts.isStringLiteral(node) ||
-        ts.isNoSubstitutionTemplateLiteral(node) ||
-        ts.isTemplateHead(node) ||
-        ts.isTemplateMiddle(node) ||
-        ts.isTemplateTail(node)
-      ) {
+      } else if (isStringLike(node)) {
         const start = node.getStart(source);
         const end = node.end;
-        const fragment =
-          ts.isTemplateHead(node) ||
-          ts.isTemplateMiddle(node) ||
-          ts.isTemplateTail(node)
-            ? node.text.trim()
-            : node.text;
-        // Arguments of t() are the sanctioned path for user-visible strings.
-        if (!contains(translationCalls, start, end)) {
-          if (contains(attributeInitialisers, start, end)) {
-            const attribute = attributeInitialisers.find(
-              (range) => start >= range.start && end <= range.end,
-            );
-            if (attribute && !attribute.structural) text = fragment;
-          } else if (contains(expressionContainers, start, end)) {
-            text = fragment;
-          } else if (
-            isHoistedDeclarationLiteral(node) &&
-            !HOISTED_PLUMBING_PATTERNS.some((pattern) =>
-              pattern.test(node.text),
-            )
-          ) {
-            text = fragment;
-          }
+        const attribute = attributeInitialisers.find(
+          (range) => start >= range.start && end <= range.end,
+        );
+        const structural =
+          (attribute !== undefined && attribute.structural) ||
+          contains(translationCalls, start, end) ||
+          contains(plumbingCalls, start, end) ||
+          isModuleSpecifier(node) ||
+          inTypePosition(node) ||
+          isDiscriminatorOperand(node) ||
+          isStyleObjectValue(node);
+        if (!structural && !isPlumbingText(node)) {
+          text = isTemplatePart(node) ? node.text.trim() : node.text;
         }
       }
       if (text !== undefined && COPY_LIKE.test(text)) {
@@ -154,8 +293,9 @@ function scanForHardcodedJsxStrings(files: string[]): Violation[] {
 function withFixtureFile<T>(
   code: string,
   run: (fixturePath: string) => T,
+  extension = ".tsx",
 ): T {
-  const fixture = join(i18nDir, "__scan_fixture__.tsx");
+  const fixture = join(i18nDir, `__scan_fixture__${extension}`);
   try {
     writeFileSync(fixture, code);
     return run(fixture);
@@ -171,8 +311,8 @@ function sourceFilesUnder(dir: string): string[] {
     if (entry.isDirectory()) {
       found.push(...sourceFilesUnder(path));
     } else if (
-      /\.(tsx|jsx)$/.test(entry.name) &&
-      !/\.test\.(tsx|jsx)$/.test(entry.name)
+      /\.(tsx|jsx|ts)$/.test(entry.name) &&
+      !/\.test\.(tsx|jsx|ts)$/.test(entry.name)
     ) {
       found.push(path);
     }
@@ -226,7 +366,7 @@ describe("i18n", () => {
     }
   });
 
-  it("hardcoded_string_scan_catches_text_literals_expressions_and_attributes", () => {
+  it("hardcoded_string_scan_fails_on_jsx_literal", () => {
     const code = [
       "export const Fixture = ({ connecting }: { connecting: boolean }) => (",
       "  <div>",
@@ -237,7 +377,7 @@ describe("i18n", () => {
       ");",
     ].join("\n");
     const violations = withFixtureFile(code, (fixture) =>
-      scanForHardcodedJsxStrings([fixture]),
+      scanForHardcodedStrings([fixture]),
     );
     expect(violations.map((violation) => violation.text)).toEqual([
       "Add Gmail account",
@@ -259,7 +399,7 @@ describe("i18n", () => {
       ");",
     ].join("\n");
     const violations = withFixtureFile(code, (fixture) =>
-      scanForHardcodedJsxStrings([fixture]),
+      scanForHardcodedStrings([fixture]),
     );
     expect(violations.map((violation) => violation.text)).toEqual([
       "Hello",
@@ -270,22 +410,22 @@ describe("i18n", () => {
 
   it("hardcoded_string_scan_catches_copy_hoisted_into_constants", () => {
     const code = [
-      "const EMPTY_HINT = \"No messages yet\";",
+      'const EMPTY_HINT = "No messages yet";',
       "export const Fixture = ({ name }: { name: string }) => {",
-      "  const label = \"Add account\";",
+      '  const label = "Add account";',
       "  const greeting = `Welcome ${name}`;",
-      "  const key = \"common.add_gmail_account\";",
-      "  const testId = \"add-gmail-account\";",
-      "  const glob = \"src/**/*.tsx\";",
+      '  const key = "common.add_gmail_account";',
+      '  const testId = "add-gmail-account";',
+      '  const glob = "src/**/*.tsx";',
       "  return (",
-      "    <div data-testid={testId}>",
+      '    <div data-testid={testId}>',
       "      {greeting} {label} {EMPTY_HINT}",
       "    </div>",
       "  );",
       "};",
     ].join("\n");
     const violations = withFixtureFile(code, (fixture) =>
-      scanForHardcodedJsxStrings([fixture]),
+      scanForHardcodedStrings([fixture]),
     );
     expect(violations.map((violation) => violation.text)).toEqual([
       "No messages yet",
@@ -294,7 +434,69 @@ describe("i18n", () => {
     ]);
   });
 
-  it("src_tree_has_no_hardcoded_jsx_strings", () => {
-    expect(scanForHardcodedJsxStrings(sourceFilesUnder(srcDir))).toEqual([]);
+  it("hardcoded_string_scan_catches_single_word_copy_and_hoisted_ternary", () => {
+    const code = [
+      'const EMPTY_INBOX = "Inbox";',
+      'const testId = "Inbox";',
+      "export const Fixture = ({ ready }: { ready: boolean }) => {",
+      '  const status = ready ? "Syncing" : "Paused";',
+      '  return <div data-testid={testId}>{EMPTY_INBOX} {status}</div>;',
+      "};",
+    ].join("\n");
+    const violations = withFixtureFile(code, (fixture) =>
+      scanForHardcodedStrings([fixture]),
+    );
+    expect(violations.map((violation) => violation.text)).toEqual([
+      "Inbox",
+      "Syncing",
+      "Paused",
+    ]);
+  });
+
+  it("hardcoded_string_scan_catches_copy_in_ts_files_and_call_arguments", () => {
+    const code = [
+      'const HINT = "Syncing messages";',
+      "export function banner(name: string): string {",
+      "  return wrap(`Hello ${name}`);",
+      "}",
+      "function wrap(text: string): string {",
+      "  return text;",
+      "}",
+    ].join("\n");
+    const violations = withFixtureFile(
+      code,
+      (fixture) => scanForHardcodedStrings([fixture]),
+      ".ts",
+    );
+    expect(violations.map((violation) => violation.text)).toEqual([
+      "Syncing messages",
+      "Hello",
+    ]);
+  });
+
+  it("hardcoded_string_scan_catches_indirect_initializer_copy", () => {
+    const code = [
+      'const config = { title: "Account settings", tags: ["inbox"] };',
+      "export function hint(): string {",
+      '  return "All caught up";',
+      "}",
+      'export function greet(name = "stranger"): string {',
+      "  return `Hello ${name}`;",
+      "}",
+    ].join("\n");
+    const violations = withFixtureFile(code, (fixture) =>
+      scanForHardcodedStrings([fixture]),
+    );
+    expect(violations.map((violation) => violation.text)).toEqual([
+      "Account settings",
+      "inbox",
+      "All caught up",
+      "stranger",
+      "Hello",
+    ]);
+  });
+
+  it("src_tree_has_no_hardcoded_strings", () => {
+    expect(scanForHardcodedStrings(sourceFilesUnder(srcDir))).toEqual([]);
   });
 });
