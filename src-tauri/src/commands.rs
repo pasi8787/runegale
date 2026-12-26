@@ -1,12 +1,12 @@
 use runegale_domain::Account;
 use runegale_gmail::flow::FlowError;
 use runegale_store::{AccountRepo, StoreError};
-use runegale_sync::PollOutcome;
+use runegale_sync::{LazyFetchOutcome, PollOutcome};
 use serde::Serialize;
 use serde::ser::SerializeMap;
 use tauri::{AppHandle, State};
 
-use crate::state::{AppState, SyncCheckError};
+use crate::state::{AppState, LazyFetchError, SyncCheckError};
 
 /// Account shape over IPC; mirrors the domain type and never carries tokens.
 #[derive(Serialize)]
@@ -182,4 +182,48 @@ pub fn check_now_global(
         .iter()
         .map(|entry| CheckNowDto::from_entry(&entry.account_id, &entry.outcome))
         .collect())
+}
+
+impl Serialize for LazyFetchError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("code", self.code())?;
+        map.serialize_entry("message", &self.to_string())?;
+        map.end()
+    }
+}
+
+/// One thread's lazy body-fetch result (ADR 0009 step 3, #77).
+#[derive(Serialize)]
+pub struct ThreadBodiesDto {
+    pub account_id: String,
+    pub provider_thread_id: String,
+    pub outcome: &'static str,
+    pub messages: usize,
+}
+
+#[tauri::command]
+pub fn thread_fetch_bodies(
+    state: State<'_, AppState>,
+    account_id: String,
+    provider_thread_id: String,
+) -> Result<ThreadBodiesDto, LazyFetchError> {
+    let outcome = sync_runtime().block_on(
+        state
+            .engine()
+            .fetch_thread_bodies(&account_id, &provider_thread_id),
+    )?;
+    let (outcome_str, messages) = match outcome {
+        LazyFetchOutcome::Cached { messages } => ("cached", messages),
+        LazyFetchOutcome::Fetched { messages } => ("fetched", messages),
+    };
+    Ok(ThreadBodiesDto {
+        account_id,
+        provider_thread_id,
+        outcome: outcome_str,
+        messages,
+    })
 }

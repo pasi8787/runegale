@@ -10,6 +10,7 @@ use runegale_gmail::api::{
     MessageFormat, Thread,
 };
 use runegale_gmail::backoff::{self, Rng};
+use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
 use runegale_store::{
     AccountRepo, LabelRecord, LabelRepo, MessageLabelRepo, SyncStateRepo, ThreadRepo,
     delete_and_resync,
@@ -231,19 +232,23 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             new_history_id.or(last_record_id).unwrap_or_else(|| start.to_owned());
 
         let mut prepared = Vec::with_capacity(records.len());
+        let quota_policy = QuotaRetryPolicy::default();
         for record in records {
             let mut messages = Vec::with_capacity(record.messages_added.len());
             for added in &record.messages_added {
                 let full = match &added.message.payload {
                     Some(_) => added.message.clone(),
-                    None => match self
-                        .api
-                        .get_message(&added.message.id, MessageFormat::Full)
+                    None => {
+                        let api = self.api;
+                        match with_quota_retry(&quota_policy, || {
+                            api.get_message(&added.message.id, MessageFormat::Full)
+                        })
                         .await
-                    {
-                        Ok(message) => message,
-                        Err(error) => return self.handle_api_error(error, now_ms),
-                    },
+                        {
+                            Ok(message) => message,
+                            Err(error) => return self.handle_api_error(error, now_ms),
+                        }
+                    }
                 };
                 messages.push(full);
             }

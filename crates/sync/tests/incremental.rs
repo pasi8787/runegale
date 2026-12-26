@@ -42,6 +42,7 @@ struct FakeState {
     history_script: VecDeque<Result<HistoryPage, ApiError>>,
     history_calls: Vec<(String, Option<String>)>,
     get_message_calls: Vec<String>,
+    get_message_script: VecDeque<Result<Message, ApiError>>,
 }
 
 #[derive(Default)]
@@ -79,6 +80,11 @@ impl FakeGmailApi {
 
     fn queue_history(&self, page: Result<HistoryPage, ApiError>) -> &Self {
         self.state.lock().unwrap().history_script.push_back(page);
+        self
+    }
+
+    fn queue_get_message(&self, result: Result<Message, ApiError>) -> &Self {
+        self.state.lock().unwrap().get_message_script.push_back(result);
         self
     }
 
@@ -141,6 +147,9 @@ impl GmailApi for FakeGmailApi {
     async fn get_message(&self, id: &str, _format: MessageFormat) -> Result<Message, ApiError> {
         let mut st = self.state.lock().unwrap();
         st.get_message_calls.push((*id).to_owned());
+        if let Some(result) = st.get_message_script.pop_front() {
+            return result;
+        }
         st.messages.get(id).cloned().ok_or_else(network_error)
     }
 
@@ -166,6 +175,15 @@ fn network_error() -> ApiError {
 
 fn quota_error() -> ApiError {
     let mut params_map = BTreeMap::new();
+    params_map.insert("status".to_owned(), "429".to_owned());
+    ApiError::new(ApiErrorCode::Quota, params_map)
+}
+
+// retry_after_secs=0 keeps the quota retry loop instant in tests.
+fn retryable_quota_error() -> ApiError {
+    let mut params_map = BTreeMap::new();
+    params_map.insert("retryable".to_owned(), "true".to_owned());
+    params_map.insert("retry_after_secs".to_owned(), "0".to_owned());
     params_map.insert("status".to_owned(), "429".to_owned());
     ApiError::new(ApiErrorCode::Quota, params_map)
 }
@@ -1423,4 +1441,51 @@ async fn base64_inline_body_tolerates_whitespace() {
     let parts = parts_for(&db.conn, "m1");
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].2, "hello world", "base64 line breaks must be tolerated");
+}
+
+#[tokio::test]
+async fn payload_less_message_retries_quota_error_before_storing() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h0", 0);
+    let history_id = seed_initial(&mut db, &fake).await;
+
+    let full = Message {
+        id: "m1".to_owned(),
+        thread_id: "t1".to_owned(),
+        snippet: Some("snippet".to_owned()),
+        history_id: None,
+        label_ids: vec![],
+        internal_date: Some("1700000000000".to_owned()),
+        payload: Some(text_part(vec![], "text/plain", "hello")),
+    };
+    let mut record = history_record(&history_id);
+    record.messages_added.push(added(payload_less_msg("m1", "t1")));
+    fake.queue_history(page(vec![record], &history_id));
+    fake.queue_get_message(Err(retryable_quota_error()));
+    fake.queue_get_message(Ok(full));
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::Applied { .. }), "got {outcome:?}");
+    assert_eq!(fake.get_message_call_count(), 2);
+    assert!(read_raw(&db.conn, "m1").0.is_some(), "body persisted after retry");
+}
+
+#[tokio::test]
+async fn persistent_quota_error_in_get_message_backs_off_after_retries() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h0", 0);
+    let history_id = seed_initial(&mut db, &fake).await;
+
+    let mut record = history_record(&history_id);
+    record.messages_added.push(added(payload_less_msg("m1", "t1")));
+    fake.queue_history(page(vec![record], &history_id));
+    for _ in 0..5 {
+        fake.queue_get_message(Err(retryable_quota_error()));
+    }
+
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::BackedOff { .. }), "got {outcome:?}");
+    assert_eq!(fake.get_message_call_count(), 5);
 }

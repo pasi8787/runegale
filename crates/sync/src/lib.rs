@@ -1,5 +1,6 @@
 pub mod incremental;
 pub mod initial;
+pub mod lazy_fetch;
 pub mod poller;
 pub mod progress;
 
@@ -11,6 +12,7 @@ pub use initial::{
     InitialCursor, InitialPhase, InitialSync, InitialSyncReport, ProgressEvent, ProgressSink,
     SyncError,
 };
+pub use lazy_fetch::{LazyBodyFetch, LazyFetchOutcome};
 pub use poller::{
     MAX_POLL_INTERVAL_MS, POLL_INTERVAL_MS, CheckNowEntry, SyncPoller, check_now_all,
 };

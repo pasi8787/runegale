@@ -34,7 +34,8 @@ fn main() {
             commands::account_list,
             commands::account_reconnect,
             commands::account_check_now,
-            commands::check_now_global
+            commands::check_now_global,
+            commands::thread_fetch_bodies
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

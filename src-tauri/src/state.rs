@@ -13,8 +13,8 @@ use runegale_gmail::tokens::{TokenError, TokenStore, system_time_ms};
 use runegale_gmail::vault::CredentialManagerVault;
 use runegale_store::{AccountRepo, open_db};
 use runegale_sync::{
-    AccountStatusEvents, CheckNowEntry, InitialSync, PollOutcome, SyncError, SyncPoller,
-    TauriProgressSink, check_now_all,
+    AccountStatusEvents, CheckNowEntry, InitialSync, LazyBodyFetch, LazyFetchOutcome, PollOutcome,
+    SyncError, SyncPoller, TauriProgressSink, check_now_all,
 };
 use tauri::AppHandle;
 
@@ -303,6 +303,34 @@ impl SyncEngine {
         outcome
     }
 
+    /// Lazy-fetches one thread's message bodies behind quota retry (ADR 0009 step 3).
+    pub async fn fetch_thread_bodies(
+        &self,
+        account_id: &str,
+        provider_thread_id: &str,
+    ) -> Result<LazyFetchOutcome, LazyFetchError> {
+        let account = {
+            let conn = self.db.lock().await;
+            match AccountRepo::get(&conn, account_id) {
+                Ok(Some(account)) => account,
+                Ok(None) => return Err(LazyFetchError::AccountNotFound),
+                Err(error) => {
+                    tracing::warn!(error = %error, "account lookup for lazy fetch failed");
+                    return Err(LazyFetchError::Store);
+                }
+            }
+        };
+        if account.status == AccountStatus::ReauthRequired {
+            return Err(LazyFetchError::ReauthRequired);
+        }
+        let api = self.client_for(&account);
+        let mut conn = self.db.lock().await;
+        LazyBodyFetch::new(&api, &mut conn, account_id)
+            .ensure_thread_bodies(provider_thread_id)
+            .await
+            .map_err(LazyFetchError::Sync)
+    }
+
     pub async fn check_now(&self, account_id: &str) -> Result<PollOutcome, SyncCheckError> {
         let account = self.account(account_id).await?;
         if account.status == AccountStatus::ReauthRequired {
@@ -446,6 +474,48 @@ impl From<runegale_store::StoreError> for SyncCheckError {
     fn from(error: runegale_store::StoreError) -> Self {
         tracing::warn!(error = %error, "account store error");
         Self::Store(error)
+    }
+}
+
+#[derive(Debug)]
+pub enum LazyFetchError {
+    AccountNotFound,
+    ReauthRequired,
+    Store,
+    Sync(SyncError),
+}
+
+impl LazyFetchError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::AccountNotFound => "account_not_found",
+            Self::ReauthRequired => "reauth_required",
+            Self::Store => "store",
+            Self::Sync(error) => match error {
+                SyncError::Api(api_error) if api_error.code() == ApiErrorCode::Quota => "quota",
+                _ => "sync",
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for LazyFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AccountNotFound => f.write_str("account not found"),
+            Self::ReauthRequired => f.write_str("account requires reconnection"),
+            Self::Store => f.write_str("local account storage failed"),
+            Self::Sync(_) => f.write_str("thread body fetch failed"),
+        }
+    }
+}
+
+impl std::error::Error for LazyFetchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Sync(error) => Some(error),
+            Self::AccountNotFound | Self::ReauthRequired | Self::Store => None,
+        }
     }
 }
 
