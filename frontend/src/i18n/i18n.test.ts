@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { renderKeys } from "../../scripts/gen-keys.mjs";
 import { t } from "./index";
 import { I18N_KEYS } from "./keys";
 
@@ -232,7 +233,15 @@ function scanForHardcodedStrings(files: string[]): Violation[] {
       if (ts.isCallExpression(node)) {
         const range = { start: node.getStart(source), end: node.end };
         if (ts.isIdentifier(node.expression) && node.expression.text === "t") {
-          translationCalls.push(range);
+          // Only the key argument is exempt; string params are copy that
+          // belongs in the catalog, so they must be flagged.
+          const keyArgument = node.arguments[0];
+          if (keyArgument !== undefined) {
+            translationCalls.push({
+              start: keyArgument.getStart(source),
+              end: keyArgument.end,
+            });
+          }
         } else if (
           isImportMetaCall(node) ||
           DOM_QUERY_METHODS.has(calleeName(node.expression) ?? "")
@@ -339,12 +348,10 @@ function catalogKeys(): string[] {
 
 describe("i18n", () => {
   it("t_resolves_key_with_params", () => {
-    expect(t("common.thread_row_subject", { subject: "Weekly report" })).toBe(
-      "Subject: Weekly report",
+    expect(t("common.thread_row_subject", { subject: 42 })).toBe(
+      "Subject: 42",
     );
-    expect(t("errors.quota", { detail: "daily limit reached" })).toContain(
-      "daily limit reached",
-    );
+    expect(t("errors.quota", { detail: 7 })).toContain("7");
   });
 
   it("missing_key_falls_back_to_english_never_blank", () => {
@@ -358,6 +365,12 @@ describe("i18n", () => {
 
   it("generated_keys_match_catalogs", () => {
     expect([...I18N_KEYS]).toEqual(catalogKeys());
+  });
+
+  it("render_keys_emits_valid_fallback_for_empty_catalog", () => {
+    const output = renderKeys([]);
+    expect(output).toContain("export type I18nKey = never;");
+    expect(output).not.toContain("I18nKey =\n;");
   });
 
   it("every_on_disk_catalog_key_resolves_via_t", () => {
@@ -384,6 +397,18 @@ describe("i18n", () => {
       "Sync now",
       "Connecting…",
       "Add Gmail account",
+    ]);
+  });
+
+  it("hardcoded_string_scan_flags_string_values_in_t_params", () => {
+    const code = [
+      'export const failure = () => t("errors.network", { detail: "daily limit reached" });',
+    ].join("\n");
+    const violations = withFixtureFile(code, (fixture) =>
+      scanForHardcodedStrings([fixture]),
+    );
+    expect(violations.map((violation) => violation.text)).toEqual([
+      "daily limit reached",
     ]);
   });
 

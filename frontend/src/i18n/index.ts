@@ -1,6 +1,6 @@
 import type { I18nKey } from "./keys";
 
-type Catalog = Record<string, string>;
+type Catalog = Record<string, unknown>;
 
 export type I18nParams = Record<string, string | number>;
 
@@ -32,15 +32,25 @@ function interpolate(
   );
 }
 
+// A non-string leaf (a JSON shape gen-keys.mjs rejects) resolves as missing
+// so t() keeps its never-blank contract instead of stringifying junk.
+function catalogText(
+  catalog: Catalog | undefined,
+  leaf: string,
+): string | undefined {
+  const value = catalog?.[leaf];
+  return typeof value === "string" ? value : undefined;
+}
+
 export function t(key: I18nKey | (string & {}), params?: I18nParams): string {
   const separator = key.indexOf(".");
   const namespace = separator === -1 ? "" : key.slice(0, separator);
   const leaf = separator === -1 ? key : key.slice(separator + 1);
 
-  let text = catalogs[namespace]?.[leaf];
+  let text = catalogText(catalogs[namespace], leaf);
   if (text === undefined) {
     for (const fallback of FALLBACK_NAMESPACES) {
-      text = catalogs[fallback]?.[leaf];
+      text = catalogText(catalogs[fallback], leaf);
       if (text !== undefined) break;
     }
   }
