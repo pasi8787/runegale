@@ -31,6 +31,15 @@ const NON_COPY_ATTRIBUTES = new Set([
   "htmlFor",
 ]);
 
+// Structural exceptions for hoisted (non-JSX) string constants: i18n keys
+// handed to t() (namespace.leaf shape), file globs/paths, and
+// identifier-shaped slugs (test ids, element ids) are plumbing, not copy.
+const HOISTED_PLUMBING_PATTERNS = [
+  /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/,
+  /[*\\/]/,
+  /^[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$/,
+];
+
 interface Range {
   start: number;
   end: number;
@@ -38,6 +47,21 @@ interface Range {
 
 function contains(ranges: Range[], start: number, end: number): boolean {
   return ranges.some((range) => start >= range.start && end <= range.end);
+}
+
+function isHoistedDeclarationLiteral(node: ts.Node): boolean {
+  const parent = node.parent;
+  if (parent === undefined) return false;
+  if (ts.isVariableDeclaration(parent)) return parent.initializer === node;
+  if (ts.isTemplateExpression(parent)) {
+    const grandparent = parent.parent;
+    return (
+      grandparent !== undefined &&
+      ts.isVariableDeclaration(grandparent) &&
+      grandparent.initializer === parent
+    );
+  }
+  return false;
 }
 
 function scanForHardcodedJsxStrings(files: string[]): Violation[] {
@@ -85,19 +109,35 @@ function scanForHardcodedJsxStrings(files: string[]): Violation[] {
         text = node.getText(source).trim();
       } else if (
         ts.isStringLiteral(node) ||
-        ts.isNoSubstitutionTemplateLiteral(node)
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateHead(node) ||
+        ts.isTemplateMiddle(node) ||
+        ts.isTemplateTail(node)
       ) {
         const start = node.getStart(source);
         const end = node.end;
+        const fragment =
+          ts.isTemplateHead(node) ||
+          ts.isTemplateMiddle(node) ||
+          ts.isTemplateTail(node)
+            ? node.text.trim()
+            : node.text;
         // Arguments of t() are the sanctioned path for user-visible strings.
         if (!contains(translationCalls, start, end)) {
           if (contains(attributeInitialisers, start, end)) {
             const attribute = attributeInitialisers.find(
               (range) => start >= range.start && end <= range.end,
             );
-            if (attribute && !attribute.structural) text = node.text;
+            if (attribute && !attribute.structural) text = fragment;
           } else if (contains(expressionContainers, start, end)) {
-            text = node.text;
+            text = fragment;
+          } else if (
+            isHoistedDeclarationLiteral(node) &&
+            !HOISTED_PLUMBING_PATTERNS.some((pattern) =>
+              pattern.test(node.text),
+            )
+          ) {
+            text = fragment;
           }
         }
       }
@@ -204,6 +244,53 @@ describe("i18n", () => {
       "Sync now",
       "Connecting…",
       "Add Gmail account",
+    ]);
+  });
+
+  it("hardcoded_string_scan_catches_template_parts_in_expressions_and_attributes", () => {
+    const code = [
+      "export const Fixture = ({ name, count }: { name: string; count: number }) => (",
+      "  <div>",
+      "    <span>{`Hello ${name}, ${count} new`}</span>",
+      "    <button title={`Sync ${name}`}>{name}</button>",
+      "    <button className={`btn ${name}`} data-testid={`cell-${name}`} />",
+      "    <span>{t(`common.${name}`)}</span>",
+      "  </div>",
+      ");",
+    ].join("\n");
+    const violations = withFixtureFile(code, (fixture) =>
+      scanForHardcodedJsxStrings([fixture]),
+    );
+    expect(violations.map((violation) => violation.text)).toEqual([
+      "Hello",
+      "new",
+      "Sync",
+    ]);
+  });
+
+  it("hardcoded_string_scan_catches_copy_hoisted_into_constants", () => {
+    const code = [
+      "const EMPTY_HINT = \"No messages yet\";",
+      "export const Fixture = ({ name }: { name: string }) => {",
+      "  const label = \"Add account\";",
+      "  const greeting = `Welcome ${name}`;",
+      "  const key = \"common.add_gmail_account\";",
+      "  const testId = \"add-gmail-account\";",
+      "  const glob = \"src/**/*.tsx\";",
+      "  return (",
+      "    <div data-testid={testId}>",
+      "      {greeting} {label} {EMPTY_HINT}",
+      "    </div>",
+      "  );",
+      "};",
+    ].join("\n");
+    const violations = withFixtureFile(code, (fixture) =>
+      scanForHardcodedJsxStrings([fixture]),
+    );
+    expect(violations.map((violation) => violation.text)).toEqual([
+      "No messages yet",
+      "Add account",
+      "Welcome",
     ]);
   });
 
