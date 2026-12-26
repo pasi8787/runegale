@@ -1,7 +1,7 @@
 use runegale_domain::Account;
 use runegale_gmail::flow::FlowError;
 use runegale_gmail::retry::QuotaRetryPolicy;
-use runegale_store::{AccountRepo, StoreError};
+use runegale_store::{AccountRepo, PageCursor, StoreError, ThreadListItem, ThreadRepo};
 use runegale_sync::{LazyFetchOutcome, PollOutcome};
 use serde::Serialize;
 use serde::ser::SerializeMap;
@@ -110,6 +110,118 @@ pub async fn account_reconnect(
     // A reauth-required account stops its sync task; reconnect restarts it.
     state.engine().start_account(&app, account.clone());
     Ok(AccountDto::from(&account))
+}
+
+#[derive(Debug)]
+pub enum ThreadsListError {
+    Store,
+}
+
+impl ThreadsListError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Store => "threads_list_store_failed",
+        }
+    }
+}
+
+impl Serialize for ThreadsListError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("code", self.code())?;
+        map.serialize_entry("message", &self.to_string())?;
+        map.end()
+    }
+}
+
+impl std::fmt::Display for ThreadsListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store => f.write_str("thread list could not be read from local storage"),
+        }
+    }
+}
+
+impl std::error::Error for ThreadsListError {}
+
+impl From<StoreError> for ThreadsListError {
+    fn from(error: StoreError) -> Self {
+        tracing::warn!(error = %error, "thread list store error");
+        Self::Store
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct ThreadsListCursorArg {
+    pub latest_date_ms: i64,
+    pub thread_id: String,
+}
+
+#[derive(Serialize)]
+pub struct ThreadListItemDto {
+    pub id: String,
+    pub provider_thread_id: String,
+    pub subject: String,
+    pub snippet: String,
+    pub senders: Vec<String>,
+    pub latest_date_ms: i64,
+    pub unread_count: u32,
+}
+
+impl From<&ThreadListItem> for ThreadListItemDto {
+    fn from(item: &ThreadListItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            provider_thread_id: item.provider_thread_id.clone(),
+            subject: item.subject.clone(),
+            snippet: item.snippet.clone(),
+            senders: item.senders.clone(),
+            latest_date_ms: item.latest_date_ms,
+            unread_count: item.unread_count,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ThreadsListPageDto {
+    pub items: Vec<ThreadListItemDto>,
+    pub next_cursor: Option<ThreadsListCursorArg>,
+}
+
+const THREADS_LIST_PAGE_SIZE: u32 = 50;
+
+/// One virtualized-list page of threads for an account (#64): newest first,
+/// keyset-paginated through `idx_threads_order`.
+#[tauri::command]
+pub fn threads_list(
+    state: State<'_, AppState>,
+    account_id: String,
+    location: Option<String>,
+    cursor: Option<ThreadsListCursorArg>,
+    limit: Option<u32>,
+) -> Result<ThreadsListPageDto, ThreadsListError> {
+    let page_cursor = cursor.map(|cursor| PageCursor {
+        latest_date_ms: cursor.latest_date_ms,
+        thread_id: cursor.thread_id,
+    });
+    let items = ThreadRepo::list_items(
+        &state.db().lock().expect("db lock"),
+        &account_id,
+        location.as_deref(),
+        i64::from(limit.unwrap_or(THREADS_LIST_PAGE_SIZE)),
+        page_cursor.as_ref(),
+    )?;
+    let next_cursor = items.last().map(|item| ThreadsListCursorArg {
+        latest_date_ms: item.latest_date_ms,
+        thread_id: item.id.clone(),
+    });
+    Ok(ThreadsListPageDto {
+        items: items.iter().map(ThreadListItemDto::from).collect(),
+        next_cursor,
+    })
 }
 
 /// One account's result of an immediate incremental check (#62).

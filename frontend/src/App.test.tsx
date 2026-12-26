@@ -1,9 +1,27 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// jsdom reports zero-height elements, which would make the virtualized
+// thread list believe nothing is visible and render no rows.
+beforeAll(() => {
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    configurable: true,
+    get() {
+      return 400;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get() {
+      return 320;
+    },
+  });
+});
 
 vi.mock("./ipc/client", () => ({
   listAccounts: vi.fn(),
   addGmailAccount: vi.fn(),
+  listThreads: vi.fn(),
   prefetchThreadBodies: vi.fn(),
   asAccountError: (error: unknown) => {
     if (
@@ -18,7 +36,11 @@ vi.mock("./ipc/client", () => ({
   },
 }));
 
-import { addGmailAccount, listAccounts } from "./ipc/client";
+import {
+  addGmailAccount,
+  listAccounts,
+  listThreads,
+} from "./ipc/client";
 import { App } from "./App";
 
 const account = {
@@ -35,7 +57,9 @@ describe("App", () => {
   beforeEach(() => {
     vi.mocked(listAccounts).mockReset();
     vi.mocked(addGmailAccount).mockReset();
+    vi.mocked(listThreads).mockReset();
     vi.mocked(listAccounts).mockResolvedValue([]);
+    vi.mocked(listThreads).mockResolvedValue({ items: [], next_cursor: null });
   });
 
   it("renders_three_pane_skeleton", async () => {
@@ -65,6 +89,28 @@ describe("App", () => {
       ),
     );
     expect(screen.queryByTestId("add-gmail-account")).toBeNull();
+  });
+
+  it("active_account_loads_thread_rows_into_the_middle_pane", async () => {
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads).mockResolvedValue({
+      items: [
+        {
+          id: "thr-1",
+          provider_thread_id: "prov-1",
+          subject: "Hello there",
+          snippet: "First lines…",
+          senders: ["sender@example.com"],
+          latest_date_ms: 1_700_000_000_000,
+          unread_count: 1,
+        },
+      ],
+      next_cursor: null,
+    });
+    render(<App />);
+    const row = await screen.findByTestId("thread-row");
+    expect(row.dataset.threadId).toBe("prov-1");
+    expect(listThreads).toHaveBeenCalledWith(account.id, null);
   });
 
   it("connect_failure_shows_error_code_without_crashing", async () => {

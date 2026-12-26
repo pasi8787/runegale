@@ -214,6 +214,87 @@ fn thread_list_pagination_cursor_returns_next_page() {
 }
 
 #[test]
+fn threads_list_query_returns_paginated_page_in_desc_order() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    for (id, date) in [
+        ("thr-5", 5_000),
+        ("thr-4", 4_000),
+        ("thr-3", 3_000),
+        ("thr-2", 2_000),
+        ("thr-1", 1_000),
+    ] {
+        seed_thread(&conn, "acc-1", id, date);
+        MessageRepo::upsert(
+            &conn,
+            &MessageRecord {
+                account_id: "acc-1".to_string(),
+                thread_id: id.to_string(),
+                provider_message_id: format!("gmsg-{id}"),
+                subject: format!("Re: {id}"),
+                senders: vec![format!("sender-{id}@example.com")],
+                date_ms: date,
+                snippet: format!("snippet {id}"),
+                raw: None,
+                raw_state: RawState::Absent,
+                parse_status: ParseStatus::Pending,
+            },
+        )
+        .expect("seed message");
+    }
+
+    let first = ThreadRepo::list_items(&conn, "acc-1", None, 2, None)
+        .expect("first page");
+    let ids: Vec<&str> = first.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["thr-5", "thr-4"], "newest-first by latest_date_ms");
+    assert_eq!(
+        first[0].senders,
+        ["sender-thr-5@example.com"],
+        "representative sender comes from the thread's newest message"
+    );
+    assert_eq!(first[0].subject, "Subject thr-5");
+    assert_eq!(first[0].latest_date_ms, 5_000);
+    assert_eq!(first[0].unread_count, 0);
+
+    let last_of_first = first.last().expect("non-empty page");
+    let cursor = PageCursor {
+        latest_date_ms: last_of_first.latest_date_ms,
+        thread_id: last_of_first.id.clone(),
+    };
+    let second = ThreadRepo::list_items(&conn, "acc-1", None, 2, Some(&cursor))
+        .expect("second page");
+    let ids: Vec<&str> = second.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["thr-3", "thr-2"]);
+
+    let third = ThreadRepo::list_items(
+        &conn,
+        "acc-1",
+        None,
+        2,
+        Some(&PageCursor {
+            latest_date_ms: second.last().expect("non-empty page").latest_date_ms,
+            thread_id: second.last().expect("non-empty page").id.clone(),
+        }),
+    )
+    .expect("third page");
+    let ids: Vec<&str> = third.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["thr-1"]);
+
+    let empty = ThreadRepo::list_items(
+        &conn,
+        "acc-1",
+        None,
+        2,
+        Some(&PageCursor {
+            latest_date_ms: 1_000,
+            thread_id: "thr-1".to_string(),
+        }),
+    )
+    .expect("past-the-end page");
+    assert!(empty.is_empty());
+}
+
+#[test]
 fn part_and_label_repos_round_trip() {
     let (_db, conn) = setup();
     seed_account(&conn, "acc-1");

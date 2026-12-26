@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { t } from "./i18n";
-import type { AccountDto, AccountError } from "./ipc/client";
-import { addGmailAccount, asAccountError, listAccounts } from "./ipc/client";
+import type {
+  AccountDto,
+  AccountError,
+  ThreadCursor,
+  ThreadListItem,
+} from "./ipc/client";
+import {
+  addGmailAccount,
+  asAccountError,
+  listAccounts,
+  listThreads,
+} from "./ipc/client";
 import { collectThreadIds, createThreadPrefetch } from "./prefetch";
+import { ThreadList } from "./panes/threadlist/ThreadList";
 
 const gridStyle: CSSProperties = {
   display: "grid",
@@ -16,6 +27,8 @@ const paneStyle: CSSProperties = {
   minWidth: 0,
 };
 
+const THREAD_PAGE_END_THRESHOLD_PX = 200;
+
 export function App() {
   const [accounts, setAccounts] = useState<AccountDto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -24,7 +37,15 @@ export function App() {
   // Newly arrived bodies only need a re-render so rendered rows can pick
   // the cached content up; the revision is the signal itself.
   const [, setBodiesRevision] = useState(0);
-  const threadListRef = useRef<HTMLElement>(null);
+  const [threads, setThreads] = useState<ThreadListItem[]>([]);
+  const [threadsLoading, setThreadsLoading] = useState(false);
+  const [threadsError, setThreadsError] = useState<AccountError | null>(null);
+  const [nextCursor, setNextCursor] = useState<ThreadCursor | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
+    null,
+  );
+  const loadingMoreRef = useRef(false);
+  const threadListRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -62,25 +83,84 @@ export function App() {
       });
   }, []);
 
-  const prefetchAccountId = accounts.find(
+  const activeAccountId = accounts.find(
     (account) => account.status !== "reauth_required",
   )?.id;
+
   const prefetch = useMemo(
     () =>
-      prefetchAccountId === undefined
+      activeAccountId === undefined
         ? undefined
-        : createThreadPrefetch(prefetchAccountId, {
+        : createThreadPrefetch(activeAccountId, {
             onNewBodies: () => setBodiesRevision((revision) => revision + 1),
           }),
-    [prefetchAccountId],
+    [activeAccountId],
   );
+
+  useEffect(() => {
+    if (activeAccountId === undefined) {
+      setThreads([]);
+      setNextCursor(null);
+      setSelectedThreadId(null);
+      return;
+    }
+    let cancelled = false;
+    setThreadsLoading(true);
+    listThreads(activeAccountId, null)
+      .then((page) => {
+        if (cancelled) return;
+        setThreads(page.items);
+        setNextCursor(page.next_cursor);
+        setThreadsError(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setThreadsError(asAccountError(err));
+      })
+      .finally(() => {
+        if (!cancelled) setThreadsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAccountId]);
+
+  const loadMoreThreads = useCallback(() => {
+    const container = threadListRef.current;
+    if (
+      container === null ||
+      activeAccountId === undefined ||
+      nextCursor === null ||
+      loadingMoreRef.current
+    ) {
+      return;
+    }
+    const nearEnd =
+      container.scrollTop +
+        container.clientHeight >=
+      container.scrollHeight - THREAD_PAGE_END_THRESHOLD_PX;
+    if (!nearEnd) return;
+    loadingMoreRef.current = true;
+    listThreads(activeAccountId, null, nextCursor)
+      .then((page) => {
+        setThreads((prev) => [...prev, ...page.items]);
+        setNextCursor(page.next_cursor);
+      })
+      .catch(() => {})
+      .finally(() => {
+        loadingMoreRef.current = false;
+      });
+  }, [activeAccountId, nextCursor]);
 
   const handleThreadScroll = useCallback(() => {
     const container = threadListRef.current;
-    if (container === null || prefetch === undefined) return;
-    const { visible, ordered } = collectThreadIds(container);
-    prefetch.onVisibleIdsChange(visible, ordered);
-  }, [prefetch]);
+    if (container === null) return;
+    if (prefetch !== undefined) {
+      const { visible, ordered } = collectThreadIds(container);
+      prefetch.onVisibleIdsChange(visible, ordered);
+    }
+    loadMoreThreads();
+  }, [prefetch, loadMoreThreads]);
 
   const showConnectButton = !loading && accounts.length === 0;
 
@@ -111,12 +191,21 @@ export function App() {
           </p>
         )}
       </aside>
-      <section
-        data-testid="thread-list"
-        ref={threadListRef}
-        onScroll={handleThreadScroll}
-        style={paneStyle}
-      />
+      <section data-testid="thread-list" style={paneStyle}>
+        {threadsError && (
+          <p data-testid="thread-list-error" role="alert">
+            {threadsError.code}: {threadsError.message}
+          </p>
+        )}
+        <ThreadList
+          items={threads}
+          loading={threadsLoading}
+          selectedThreadId={selectedThreadId}
+          onSelectThread={setSelectedThreadId}
+          onScroll={handleThreadScroll}
+          scrollRef={threadListRef}
+        />
+      </section>
       <main data-testid="reading-pane" style={paneStyle} />
     </div>
   );
