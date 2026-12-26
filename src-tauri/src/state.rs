@@ -12,7 +12,7 @@ use runegale_gmail::flow::{ConnectFlow, OpenUrlError};
 use runegale_gmail::oauth::{google_client_id, google_client_secret};
 use runegale_gmail::tokens::{TokenError, TokenStore, system_time_ms};
 use runegale_gmail::vault::CredentialManagerVault;
-use runegale_store::{AccountRepo, open_db};
+use runegale_store::{AccountRepo, ThreadRepo, open_db};
 use runegale_sync::{
     AccountStatusEvents, CheckNowEntry, InitialSync, LazyFetchOutcome, PollOutcome, SyncError,
     SyncPoller, TauriProgressSink, cached_thread_bodies, check_now_all, store_thread_bodies,
@@ -20,6 +20,10 @@ use runegale_sync::{
 use tauri::AppHandle;
 
 const DB_FILE_NAME: &str = "runegale.sqlite3";
+// ADR 0009: one `threads.get(full)` costs 120 quota units against the
+// 6,000-units/min ceiling, so the per-call prefetch budget caps a burst at
+// 5 x 120 = 600 units regardless of how many ids the view passes.
+pub const PREFETCH_MAX_THREADS: usize = 5;
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const INITIAL_RETRY_BASE: Duration = Duration::from_secs(30);
 const INITIAL_RETRY_MAX: Duration = Duration::from_secs(300);
@@ -306,6 +310,109 @@ impl SyncEngine {
         outcome
     }
 
+    /// Budgeted newest-first prefetch of a view's thread bodies (ADR 0009
+    /// final step): skips already-resolved threads, spends at most
+    /// [`PREFETCH_MAX_THREADS`] network fetches, and aborts the remaining
+    /// ids when quota backpressure exhausts retry, so scrolling never turns
+    /// into a request storm.
+    pub async fn prefetch_thread_bodies(
+        &self,
+        account_id: &str,
+        provider_thread_ids: &[String],
+        policy: &QuotaRetryPolicy,
+    ) -> Result<PrefetchReport, LazyFetchError> {
+        let account = {
+            let conn = self.db.lock().await;
+            match AccountRepo::get(&conn, account_id) {
+                Ok(Some(account)) => account,
+                Ok(None) => return Err(LazyFetchError::AccountNotFound),
+                Err(error) => {
+                    tracing::warn!(error = %error, "account lookup for prefetch failed");
+                    return Err(LazyFetchError::Store);
+                }
+            }
+        };
+        if account.status == AccountStatus::ReauthRequired {
+            return Err(LazyFetchError::ReauthRequired);
+        }
+        let api = self.client_for(&account);
+        self.prefetch_thread_bodies_with(account_id, provider_thread_ids, &api, policy)
+            .await
+    }
+
+    async fn prefetch_thread_bodies_with<A: GmailApi>(
+        &self,
+        account_id: &str,
+        provider_thread_ids: &[String],
+        api: &A,
+        policy: &QuotaRetryPolicy,
+    ) -> Result<PrefetchReport, LazyFetchError> {
+        let ordered = self.prefetch_order(account_id, provider_thread_ids).await?;
+        let mut report = PrefetchReport {
+            entries: Vec::new(),
+            error: None,
+        };
+        let mut budget = PREFETCH_MAX_THREADS;
+        for id in ordered {
+            if budget == 0 {
+                break;
+            }
+            if self.thread_bodies_cached(account_id, &id).await?.is_some() {
+                continue;
+            }
+            budget -= 1;
+            match self
+                .ensure_thread_bodies_with_policy(account_id, &id, api, policy)
+                .await
+            {
+                Ok(outcome) => report.entries.push(PrefetchEntry {
+                    provider_thread_id: id,
+                    outcome,
+                }),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        provider_thread_id = %id,
+                        "prefetch stopped; remaining ids deferred to the next scroll"
+                    );
+                    report.error = Some(error);
+                    break;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Defensive re-sort: the frontend already sends newest-first, but the
+    /// store order wins on conflict. Ids with no indexed thread row are
+    /// dropped (they cannot be displayed anyway).
+    async fn prefetch_order(
+        &self,
+        account_id: &str,
+        provider_thread_ids: &[String],
+    ) -> Result<Vec<String>, LazyFetchError> {
+        let mut unique: Vec<&str> = Vec::new();
+        for id in provider_thread_ids {
+            if !unique.contains(&id.as_str()) {
+                unique.push(id);
+            }
+        }
+        let conn = self.db.lock().await;
+        let mut ordered: Vec<(String, i64)> = Vec::new();
+        for id in unique {
+            let summary = ThreadRepo::get(&conn, account_id, id)
+                .map_err(|error| {
+                    tracing::warn!(error = %error, "thread lookup for prefetch order failed");
+                    LazyFetchError::Store
+                })?;
+            if let Some(summary) = summary {
+                ordered.push((id.to_owned(), summary.latest_date_ms));
+            }
+        }
+        ordered.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        Ok(ordered.into_iter().map(|(id, _)| id).collect())
+    }
+
     /// Lazy-fetches one thread's message bodies behind quota retry (ADR 0009 step 3).
     pub async fn fetch_thread_bodies(
         &self,
@@ -336,6 +443,22 @@ impl SyncEngine {
         provider_thread_id: &str,
         api: &A,
     ) -> Result<LazyFetchOutcome, LazyFetchError> {
+        self.ensure_thread_bodies_with_policy(
+            account_id,
+            provider_thread_id,
+            api,
+            &QuotaRetryPolicy::default(),
+        )
+        .await
+    }
+
+    async fn ensure_thread_bodies_with_policy<A: GmailApi>(
+        &self,
+        account_id: &str,
+        provider_thread_id: &str,
+        api: &A,
+        policy: &QuotaRetryPolicy,
+    ) -> Result<LazyFetchOutcome, LazyFetchError> {
         if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id).await? {
             return Ok(outcome);
         }
@@ -347,7 +470,7 @@ impl SyncEngine {
         if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id).await? {
             return Ok(outcome);
         }
-        let thread: Thread = with_quota_retry(&QuotaRetryPolicy::default(), || {
+        let thread: Thread = with_quota_retry(policy, || {
             api.get_thread(provider_thread_id, MessageFormat::Full)
         })
         .await
@@ -532,6 +655,22 @@ impl From<runegale_store::StoreError> for SyncCheckError {
     }
 }
 
+/// One thread's outcome inside a prefetch batch (ADR 0009 final step, #77).
+#[derive(Debug)]
+pub struct PrefetchEntry {
+    pub provider_thread_id: String,
+    pub outcome: LazyFetchOutcome,
+}
+
+/// Partial-success prefetch report: `error` is set (with code `quota` on
+/// exhausted backpressure) when the batch aborted before covering every
+/// remaining id.
+#[derive(Debug)]
+pub struct PrefetchReport {
+    pub entries: Vec<PrefetchEntry>,
+    pub error: Option<LazyFetchError>,
+}
+
 #[derive(Debug)]
 pub enum LazyFetchError {
     AccountNotFound,
@@ -713,6 +852,221 @@ mod tests {
             outcomes.iter().filter(|o| matches!(o, LazyFetchOutcome::Fetched { .. })).count();
         assert_eq!(fetched, 1, "concurrent opens must coalesce into one fetch");
         assert_eq!(*fake.calls.lock().expect("calls lock"), 1);
+    }
+
+    fn quota_api_error() -> ApiError {
+        let mut params = BTreeMap::new();
+        params.insert("retryable".to_owned(), "true".to_owned());
+        ApiError::new(ApiErrorCode::Quota, params)
+    }
+
+    #[derive(Default)]
+    struct PrefetchFakeApi {
+        calls: std::sync::Mutex<Vec<String>>,
+        script: std::sync::Mutex<std::collections::VecDeque<Result<Thread, ApiError>>>,
+    }
+
+    impl PrefetchFakeApi {
+        fn queue(&self, result: Result<Thread, ApiError>) {
+            self.script.lock().expect("script lock").push_back(result);
+        }
+
+        fn call_ids(&self) -> Vec<String> {
+            self.calls.lock().expect("calls lock").clone()
+        }
+    }
+
+    impl GmailApi for PrefetchFakeApi {
+        async fn profile(&self) -> Result<Profile, ApiError> {
+            unreachable!("profile is not used")
+        }
+
+        async fn list_labels(&self) -> Result<Vec<Label>, ApiError> {
+            unreachable!("labels are not used")
+        }
+
+        async fn list_threads(
+            &self,
+            _query: &str,
+            _page_token: Option<&str>,
+            _page_size: u32,
+        ) -> Result<ThreadPage, ApiError> {
+            unreachable!("thread list is not used")
+        }
+
+        async fn get_thread(&self, id: &str, _format: MessageFormat) -> Result<Thread, ApiError> {
+            self.calls.lock().expect("calls lock").push(id.to_owned());
+            let scripted = self.script.lock().expect("script lock").pop_front();
+            match scripted {
+                Some(result) => result,
+                None => Ok(Thread { id: (*id).to_owned(), history_id: None, messages: vec![] }),
+            }
+        }
+
+        async fn list_messages(
+            &self,
+            _query: &str,
+            _page_token: Option<&str>,
+        ) -> Result<MessagePage, ApiError> {
+            unreachable!("message list is not used")
+        }
+
+        async fn get_message(
+            &self,
+            _id: &str,
+            _format: MessageFormat,
+        ) -> Result<Message, ApiError> {
+            unreachable!("message get is not used")
+        }
+
+        async fn list_history(
+            &self,
+            _start_history_id: &str,
+            _page_token: Option<&str>,
+        ) -> Result<HistoryPage, ApiError> {
+            unreachable!("history is not used")
+        }
+    }
+
+    async fn seed_prefetch_account(engine: &SyncEngine, thread_count: usize) {
+        {
+            let conn = engine.db.lock().await;
+            AccountRepo::upsert(
+                &conn,
+                &Account {
+                    id: "acct-1".to_owned(),
+                    provider: Provider::Gmail,
+                    email: "user@example.com".to_owned(),
+                    display_name: "User".to_owned(),
+                    status: AccountStatus::Connected,
+                },
+            )
+            .expect("seed account");
+            for index in 0..thread_count {
+                ThreadRepo::upsert(
+                    &conn,
+                    &ThreadRecord {
+                        id: format!("acct-1:thr-{index}"),
+                        account_id: "acct-1".to_owned(),
+                        provider_thread_id: format!("thr-{index}"),
+                        subject: format!("Subject {index}"),
+                        snippet: String::new(),
+                        latest_date_ms: i64::try_from(index).expect("index fits") * 1_000,
+                    },
+                )
+                .expect("seed thread");
+            }
+        }
+    }
+
+    fn thread_ids(range: std::ops::Range<usize>) -> Vec<String> {
+        range
+            .map(|index| format!("thr-{index}"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn prefetch_budget_caps_fetches_and_orders_newest_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        seed_prefetch_account(&engine, 8).await;
+        let fake = PrefetchFakeApi::default();
+        // Unsorted input, a duplicate, and an id with no thread row: the
+        // engine must dedupe, drop the unknown id, and re-sort by recency.
+        let requested = vec![
+            "thr-2".to_owned(),
+            "thr-7".to_owned(),
+            "thr-2".to_owned(),
+            "thr-9".to_owned(),
+            "thr-0".to_owned(),
+            "thr-5".to_owned(),
+            "thr-4".to_owned(),
+            "thr-1".to_owned(),
+            "thr-6".to_owned(),
+            "thr-3".to_owned(),
+        ];
+        let report = engine
+            .prefetch_thread_bodies_with("acct-1", &requested, &fake, &QuotaRetryPolicy::default())
+            .await
+            .expect("prefetch");
+        assert!(report.error.is_none());
+        assert_eq!(report.entries.len(), PREFETCH_MAX_THREADS);
+        assert_eq!(
+            fake.call_ids(),
+            vec!["thr-7", "thr-6", "thr-5", "thr-4", "thr-3"]
+        );
+        assert!(report
+            .entries
+            .iter()
+            .all(|entry| matches!(entry.outcome, LazyFetchOutcome::Fetched { messages: 0 })));
+    }
+
+    #[tokio::test]
+    async fn prefetch_skips_resolved_threads_without_spending_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        seed_prefetch_account(&engine, 6).await;
+        {
+            let conn = engine.db.lock().await;
+            // thr-5 and thr-4 resolve through the empty-body marker; thr-3
+            // through a stored message row.
+            conn.execute(
+                "UPDATE threads SET bodies_empty = 1 WHERE id IN ('acct-1:thr-5', 'acct-1:thr-4')",
+                [],
+            )
+            .expect("resolve marker");
+            conn.execute(
+                "INSERT INTO messages (account_id, thread_id, provider_message_id, raw_state)
+                 VALUES ('acct-1', 'acct-1:thr-3', 'msg-3', 'stored')",
+                [],
+            )
+            .expect("resolve message");
+        }
+        let fake = PrefetchFakeApi::default();
+        let report = engine
+            .prefetch_thread_bodies_with(
+                "acct-1",
+                &thread_ids(0..6),
+                &fake,
+                &QuotaRetryPolicy::default(),
+            )
+            .await
+            .expect("prefetch");
+        assert!(report.error.is_none());
+        assert_eq!(
+            fake.call_ids(),
+            vec!["thr-2", "thr-1", "thr-0"],
+            "resolved threads must not consume the budget"
+        );
+        assert_eq!(report.entries.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn prefetch_aborts_remaining_ids_on_exhausted_quota() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        seed_prefetch_account(&engine, 4).await;
+        let fake = PrefetchFakeApi::default();
+        fake.queue(Err(quota_api_error()));
+        // One attempt, no sleeps: the scripted quota error exhausts the
+        // policy immediately, which must abort the rest of the batch.
+        let policy = QuotaRetryPolicy {
+            max_attempts: 1,
+            ..QuotaRetryPolicy::default()
+        };
+        let report = engine
+            .prefetch_thread_bodies_with("acct-1", &thread_ids(0..4), &fake, &policy)
+            .await
+            .expect("prefetch reports partial success");
+        assert!(report.entries.is_empty());
+        assert_eq!(
+            report.error.as_ref().map(|error| error.code()),
+            Some("quota")
+        );
+        assert_eq!(fake.call_ids(), vec!["thr-3"], "batch must abort after quota");
     }
 
     #[test]

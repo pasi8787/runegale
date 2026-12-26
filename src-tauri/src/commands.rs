@@ -1,5 +1,6 @@
 use runegale_domain::Account;
 use runegale_gmail::flow::FlowError;
+use runegale_gmail::retry::QuotaRetryPolicy;
 use runegale_store::{AccountRepo, StoreError};
 use runegale_sync::{LazyFetchOutcome, PollOutcome};
 use serde::Serialize;
@@ -226,4 +227,60 @@ pub fn thread_fetch_bodies(
         outcome: outcome_str,
         messages,
     })
+}
+
+/// One prefetched thread's result (ADR 0009 final step, #77).
+#[derive(Serialize)]
+pub struct PrefetchEntryDto {
+    pub provider_thread_id: String,
+    pub outcome: &'static str,
+    pub messages: usize,
+}
+
+/// Partial-success prefetch result: `error` carries the batch-abort reason
+/// (code `quota` when retryable backpressure exhausted) without failing the
+/// threads that were fetched before the abort.
+#[derive(Serialize)]
+pub struct ThreadPrefetchDto {
+    pub entries: Vec<PrefetchEntryDto>,
+    pub error: Option<PrefetchAbortDto>,
+}
+
+#[derive(Serialize)]
+pub struct PrefetchAbortDto {
+    code: String,
+    message: String,
+}
+
+#[tauri::command]
+pub fn thread_prefetch(
+    state: State<'_, AppState>,
+    account_id: String,
+    provider_thread_ids: Vec<String>,
+) -> Result<ThreadPrefetchDto, LazyFetchError> {
+    let report = sync_runtime().block_on(state.engine().prefetch_thread_bodies(
+        &account_id,
+        &provider_thread_ids,
+        &QuotaRetryPolicy::default(),
+    ))?;
+    let entries = report
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let (outcome, messages) = match entry.outcome {
+                LazyFetchOutcome::Cached { messages } => ("cached", messages),
+                LazyFetchOutcome::Fetched { messages } => ("fetched", messages),
+            };
+            PrefetchEntryDto {
+                provider_thread_id: entry.provider_thread_id,
+                outcome,
+                messages,
+            }
+        })
+        .collect();
+    let error = report.error.map(|error| PrefetchAbortDto {
+        code: error.code().to_owned(),
+        message: error.to_string(),
+    });
+    Ok(ThreadPrefetchDto { entries, error })
 }

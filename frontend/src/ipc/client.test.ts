@@ -7,6 +7,7 @@ import {
   addGmailAccount,
   asAccountError,
   listAccounts,
+  prefetchThreadBodies,
   reconnectAccount,
 } from "./client";
 
@@ -34,6 +35,15 @@ describe("ipc client", () => {
     await reconnectAccount("acc-1");
     expect(invokeMock).toHaveBeenCalledWith("account_reconnect", {
       accountId: "acc-1",
+    });
+  });
+
+  it("prefetchThreadBodies_invokes_thread_prefetch_with_camel_case_args", async () => {
+    invokeMock.mockResolvedValue({ entries: [], error: null });
+    await prefetchThreadBodies("acc-1", ["thr-2", "thr-1"]);
+    expect(invokeMock).toHaveBeenCalledWith("thread_prefetch", {
+      accountId: "acc-1",
+      providerThreadIds: ["thr-2", "thr-1"],
     });
   });
 
