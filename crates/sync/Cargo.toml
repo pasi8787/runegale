@@ -2,3 +2,19 @@
 name = "runegale-sync"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+base64 = "0.23"
+encoding_rs = "0.8"
+runegale-domain = { path = "../domain" }
+runegale-gmail = { path = "../gmail" }
+runegale-store = { path = "../store" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.55", features = ["macros", "rt"] }
+tracing-subscriber = "0.3"

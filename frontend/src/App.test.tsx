@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./ipc/client", () => ({
   listAccounts: vi.fn(),
   addGmailAccount: vi.fn(),
+  prefetchThreadBodies: vi.fn(),
   asAccountError: (error: unknown) => {
     if (
       typeof error === "object" &&

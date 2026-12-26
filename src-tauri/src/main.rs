@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod events;
 mod state;
 
 use tauri::Manager;
@@ -24,13 +25,17 @@ fn main() {
                 .expect("app data directory could not be resolved");
             let state = AppState::new(&data_dir)
                 .expect("account state could not be initialized; is the data directory writable?");
+            state.engine().start_connected_accounts(app.handle());
             app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::account_add_gmail,
             commands::account_list,
-            commands::account_reconnect
+            commands::account_reconnect,
+            commands::account_check_now,
+            commands::check_now_global,
+            commands::thread_fetch_bodies, commands::thread_prefetch
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -65,6 +65,7 @@ fn migrations_create_all_tables_and_indexes() {
         "message_labels",
         "message_parts",
         "messages_fts",
+        "message_parts_fts",
     ] {
         let found: i64 = conn
             .query_row(
@@ -173,6 +174,54 @@ fn fts_triggers_keep_index_in_sync() {
 }
 
 #[test]
+fn message_parts_fts_indexes_bodies_and_tracks_changes() {
+    let db = TempDb::new();
+    let conn = open_db(db.path()).expect("open_db");
+    seed_account(&conn);
+    insert_message(&conn, 1, "Part body search");
+    conn.execute(
+        "INSERT INTO message_parts (id, message_id, mime_type, part_order, body, is_attachment)
+         VALUES ('part-1', 1, 'text/plain', 0, 'resumable sync progress', 0)",
+        [],
+    )
+    .expect("insert part");
+
+    let hits: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM message_parts_fts WHERE message_parts_fts MATCH 'resumable'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("fts match");
+    assert_eq!(hits, 1);
+
+    conn.execute(
+        "UPDATE message_parts SET body = 'incremental sync' WHERE id = 'part-1'",
+        [],
+    )
+    .expect("update part");
+    let stale: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM message_parts_fts WHERE message_parts_fts MATCH 'resumable'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("fts match");
+    assert_eq!(stale, 0, "old body tokens must be removed by the UPDATE trigger");
+
+    conn.execute("DELETE FROM message_parts WHERE id = 'part-1'", [])
+        .expect("delete part");
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM message_parts_fts WHERE message_parts_fts MATCH 'incremental'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("fts match");
+    assert_eq!(remaining, 0, "deleted parts must be removed from the index");
+}
+
+#[test]
 fn opening_twice_is_idempotent() {
     let db = TempDb::new();
     {
@@ -186,7 +235,7 @@ fn opening_twice_is_idempotent() {
                 row.get(0)
             })
             .expect("count migrations");
-        assert_eq!(applied, 1, "migration must not run twice");
+        assert_eq!(applied, 3, "each migration must run exactly once");
         let accounts: i64 = conn
             .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
             .expect("count accounts");

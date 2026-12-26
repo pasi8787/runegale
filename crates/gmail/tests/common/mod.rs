@@ -109,6 +109,22 @@ impl TokenVault for MemoryVault {
 pub struct StubResponse {
     pub status: u16,
     pub body: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl StubResponse {
+    pub fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +141,16 @@ pub struct StubTokenServer {
 
 impl StubTokenServer {
     pub async fn start(responses: Vec<(u16, String)>) -> Self {
+        Self::start_responses(
+            responses
+                .into_iter()
+                .map(|(status, body)| StubResponse::new(status, body))
+                .collect(),
+        )
+        .await
+    }
+
+    pub async fn start_responses(responses: Vec<StubResponse>) -> Self {
         install_global_log_capture();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -134,7 +160,6 @@ impl StubTokenServer {
         let queue: Arc<Mutex<VecDeque<StubResponse>>> = Arc::new(Mutex::new(
             responses
                 .into_iter()
-                .map(|(status, body)| StubResponse { status, body })
                 .collect(),
         ));
         let accept_requests = requests.clone();
@@ -209,8 +234,13 @@ async fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
 
 async fn write_response(mut stream: TcpStream, response: StubResponse) {
     let reason = if response.status < 400 { "OK" } else { "Error" };
+    let extra_headers: String = response
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     let head = format!(
-        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n",
         response.status,
         reason,
         response.body.len()

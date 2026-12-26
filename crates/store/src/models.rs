@@ -2,15 +2,20 @@
 pub enum RawState {
     Absent,
     Stored,
+    /// A fetch was attempted but nothing cacheable exists (no payload or
+    /// malformed MIME); marks the message terminal so lazy fetch never
+    /// refetches it.
+    NoBody,
 }
 
 impl RawState {
-    pub const ALL: [RawState; 2] = [RawState::Absent, RawState::Stored];
+    pub const ALL: [RawState; 3] = [RawState::Absent, RawState::Stored, RawState::NoBody];
 
     pub fn as_str(self) -> &'static str {
         match self {
             RawState::Absent => "absent",
             RawState::Stored => "stored",
+            RawState::NoBody => "no_body",
         }
     }
 }
@@ -22,6 +27,7 @@ impl std::str::FromStr for RawState {
         match s {
             "absent" => Ok(RawState::Absent),
             "stored" => Ok(RawState::Stored),
+            "no_body" => Ok(RawState::NoBody),
             _ => Err(()),
         }
     }

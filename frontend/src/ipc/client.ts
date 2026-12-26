@@ -34,6 +34,24 @@ export function reconnectAccount(accountId: string): Promise<AccountDto> {
   return invoke<AccountDto>("account_reconnect", { accountId });
 }
 
+export interface PrefetchEntryDto {
+  provider_thread_id: string;
+  outcome: "cached" | "fetched";
+  messages: number;
+}
+
+export interface ThreadPrefetchDto {
+  entries: PrefetchEntryDto[];
+  error: AccountError | null;
+}
+
+export function prefetchThreadBodies(
+  accountId: string,
+  providerThreadIds: string[],
+): Promise<ThreadPrefetchDto> {
+  return invoke("thread_prefetch", { accountId, providerThreadIds });
+}
+
 export function asAccountError(error: unknown): AccountError {
   if (
     typeof error === "object" &&

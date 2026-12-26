@@ -49,6 +49,12 @@ impl<V: TokenVault + ?Sized> TokenVault for Arc<V> {
     }
 }
 
+fn stored_token_from_secret(secret: &str) -> Result<Option<StoredToken>, VaultError> {
+    serde_json::from_str(secret)
+        .map(Some)
+        .map_err(|_| VaultError::Unexpected("token deserialization failed".to_owned()))
+}
+
 /// Stores one entry per account in the platform credential store:
 /// service [`VAULT_SERVICE`], username = account email, secret = JSON
 /// [`StoredToken`]. Only one writer (the active [`crate::tokens::TokenStore`])
@@ -65,7 +71,7 @@ impl TokenVault for CredentialManagerVault {
     fn store(&self, email: &str, token: &StoredToken) -> Result<(), VaultError> {
         let entry = self.entry(email)?;
         let secret = serde_json::to_string(token)
-            .map_err(|error| VaultError::Unexpected(error.to_string()))?;
+            .map_err(|_| VaultError::Unexpected("token serialization failed".to_owned()))?;
         entry.set_password(&secret)?;
         Ok(())
     }
@@ -73,9 +79,7 @@ impl TokenVault for CredentialManagerVault {
     fn load(&self, email: &str) -> Result<Option<StoredToken>, VaultError> {
         let entry = self.entry(email)?;
         match entry.get_password() {
-            Ok(secret) => serde_json::from_str(&secret)
-                .map(Some)
-                .map_err(|error| VaultError::Unexpected(error.to_string())),
+            Ok(secret) => stored_token_from_secret(&secret),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -88,5 +92,24 @@ impl TokenVault for CredentialManagerVault {
             Err(keyring::Error::NoEntry) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unexpected_deserialization_error_does_not_embed_secret_text() {
+        let fragment = "fragment-that-would-leak";
+        let secret = format!(r#"{{"refresh_token": "rt", "obtained_at": "{fragment}"}}"#);
+        let error = stored_token_from_secret(&secret)
+            .expect_err("malformed stored token is rejected");
+        let message = format!("{error:?}");
+        assert!(!message.contains(fragment), "message: {message}");
+        assert!(
+            message.contains("token deserialization failed"),
+            "message: {message}"
+        );
     }
 }

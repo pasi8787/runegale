@@ -2,7 +2,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::StubTokenServer;
+use common::{StubResponse, StubTokenServer};
 use runegale_domain::ApiErrorCode;
 use runegale_gmail::api::{token_provider, GmailApi, MessageFormat, DEFAULT_PAGE_SIZE};
 use runegale_gmail::backoff::{next_delay_with, Rng};
@@ -57,6 +57,60 @@ async fn client_sends_bearer_token_without_logging_it() {
         .map(|(_, value)| value.as_str())
         .expect("authorization header sent");
     assert_eq!(authorization, "Bearer secret-access-token");
+}
+
+#[tokio::test]
+async fn parse_failure_detail_does_not_embed_response_text() {
+    let body = serde_json::json!({
+        "emailAddress": "me@example.com",
+        "messagesTotal": "not-a-number",
+        "threadsTotal": 5,
+        "historyId": "42",
+    })
+    .to_string();
+    let server = StubTokenServer::start(vec![(200, body)]).await;
+    let client = client_for(&server, "token");
+
+    let error = client.profile().await.expect_err("malformed profile must fail");
+    assert_eq!(error.code(), ApiErrorCode::ParseFailed);
+    let detail = error
+        .params()
+        .get("detail")
+        .map(String::as_str)
+        .expect("detail param");
+    assert_eq!(detail, "response deserialization failed");
+    assert!(
+        !detail.contains("not-a-number"),
+        "response text leaked into detail: {detail}"
+    );
+}
+
+#[tokio::test]
+async fn error_reason_scrubs_embedded_secrets() {
+    let body = serde_json::json!({
+        "error": {
+            "code": 400,
+            "message": "redirect_uri_mismatch https://example.com/cb?code=ya29.secret-material&state=xyz",
+            "status": "INVALID_ARGUMENT",
+        },
+    })
+    .to_string();
+    let server = StubTokenServer::start(vec![(400, body)]).await;
+    let client = client_for(&server, "token");
+
+    let error = client.profile().await.expect_err("400 must fail");
+    assert_eq!(error.code(), ApiErrorCode::ParseFailed);
+    let reason = error
+        .params()
+        .get("reason")
+        .map(String::as_str)
+        .expect("reason param");
+    assert!(
+        !reason.contains("ya29.secret-material"),
+        "secret query value leaked into reason: {reason}"
+    );
+    assert!(reason.contains("state=xyz"), "non-secret values survive: {reason}");
+    assert!(reason.contains("[REDACTED]"), "secret slot is redacted: {reason}");
 }
 
 #[tokio::test]
@@ -218,6 +272,85 @@ async fn rate_limit_response_maps_to_retryable_code() {
 
     let profile = client.profile().await.expect("recovery after errors");
     assert_eq!(profile.history_id, "43");
+}
+
+#[tokio::test]
+async fn quota_error_carries_retry_after_hints() {
+    let quota = serde_json::json!({
+        "error": {
+            "code": 429,
+            "message": "User rate limit exceeded",
+            "status": "RESOURCE_EXHAUSTED",
+        },
+    })
+    .to_string();
+    let hint_body = r#"{"error":{"code":403,"message":"User rate limit exceeded. Retry after 2026-12-26T12:00:00.5Z","status":"RESOURCE_EXHAUSTED"}}"#;
+    let legacy_hint_body = r#"{"error":{"code":429,"message":"User rate limit exceeded. Retry after 2026-12-26 12:00:00.5 UTC","status":"RESOURCE_EXHAUSTED"}}"#;
+    let garbage_header = serde_json::json!({
+        "error": {
+            "code": 429,
+            "message": "User rate limit exceeded",
+            "status": "RESOURCE_EXHAUSTED",
+        },
+    })
+    .to_string();
+    let server = StubTokenServer::start_responses(vec![
+        StubResponse::new(429, quota.clone()).with_header("Retry-After", "30"),
+        StubResponse::new(403, hint_body),
+        StubResponse::new(429, legacy_hint_body),
+        StubResponse::new(429, garbage_header).with_header("Retry-After", "later, please"),
+        StubResponse::new(429, quota),
+    ])
+    .await;
+    let client = client_for(&server, "token");
+
+    let error = client.profile().await.expect_err("429 must fail");
+    assert_eq!(error.code(), ApiErrorCode::Quota);
+    assert_eq!(
+        error.params().get("retry_after_secs").map(String::as_str),
+        Some("30")
+    );
+    assert_eq!(
+        error.params().get("retry_after_at_ms"),
+        None
+    );
+
+    let error = client.profile().await.expect_err("403 with hint must fail");
+    assert_eq!(error.code(), ApiErrorCode::Quota);
+    assert_eq!(
+        error.params().get("retry_after_at_ms").map(String::as_str),
+        Some("1798286400500")
+    );
+    assert_eq!(
+        error.params().get("retry_after_secs"),
+        None
+    );
+
+    let error = client
+        .profile()
+        .await
+        .expect_err("legacy timestamp hint must fail");
+    assert_eq!(
+        error.params().get("retry_after_at_ms").map(String::as_str),
+        Some("1798286400500")
+    );
+
+    let error = client.profile().await.expect_err("garbage header must fail");
+    assert_eq!(
+        error.params().get("retry_after_secs"),
+        None,
+        "unparseable Retry-After must not propagate"
+    );
+
+    let error = client.profile().await.expect_err("plain quota error must fail");
+    assert_eq!(
+        error.params().get("retry_after_secs"),
+        None
+    );
+    assert_eq!(
+        error.params().get("retry_after_at_ms"),
+        None
+    );
 }
 
 struct MaxRng;

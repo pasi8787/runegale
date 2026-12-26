@@ -5,5 +5,6 @@ pub mod flow;
 pub mod loopback;
 pub mod oauth;
 pub mod redact;
+pub mod retry;
 pub mod tokens;
 pub mod vault;

@@ -1,11 +1,13 @@
 use runegale_domain::Account;
 use runegale_gmail::flow::FlowError;
+use runegale_gmail::retry::QuotaRetryPolicy;
 use runegale_store::{AccountRepo, StoreError};
+use runegale_sync::{LazyFetchOutcome, PollOutcome};
 use serde::Serialize;
 use serde::ser::SerializeMap;
-use tauri::State;
+use tauri::{AppHandle, State};
 
-use crate::state::AppState;
+use crate::state::{AppState, LazyFetchError, SyncCheckError};
 
 /// Account shape over IPC; mirrors the domain type and never carries tokens.
 #[derive(Serialize)]
@@ -83,8 +85,12 @@ impl From<StoreError> for AccountError {
 }
 
 #[tauri::command]
-pub async fn account_add_gmail(state: State<'_, AppState>) -> Result<AccountDto, AccountError> {
+pub async fn account_add_gmail(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<AccountDto, AccountError> {
     let account = state.flow().connect().await?;
+    state.engine().start_account(&app, account.clone());
     Ok(AccountDto::from(&account))
 }
 
@@ -97,8 +103,184 @@ pub async fn account_list(state: State<'_, AppState>) -> Result<Vec<AccountDto>,
 #[tauri::command]
 pub async fn account_reconnect(
     state: State<'_, AppState>,
+    app: AppHandle,
     account_id: String,
 ) -> Result<AccountDto, AccountError> {
     let account = state.flow().reconnect(&account_id).await?;
+    // A reauth-required account stops its sync task; reconnect restarts it.
+    state.engine().start_account(&app, account.clone());
     Ok(AccountDto::from(&account))
+}
+
+/// One account's result of an immediate incremental check (#62).
+#[derive(Serialize)]
+pub struct CheckNowDto {
+    pub account_id: String,
+    pub outcome: &'static str,
+}
+
+impl CheckNowDto {
+    fn from_entry(account_id: &str, outcome: &Result<PollOutcome, runegale_sync::SyncError>) -> Self {
+        Self {
+            account_id: account_id.to_owned(),
+            outcome: outcome.as_ref().map_or("error", outcome_str),
+        }
+    }
+}
+
+fn outcome_str(outcome: &PollOutcome) -> &'static str {
+    match outcome {
+        PollOutcome::Applied { .. } => "applied",
+        PollOutcome::UpToDate => "up_to_date",
+        PollOutcome::NotDue { .. } => "not_due",
+        PollOutcome::BackingOff { .. } => "backing_off",
+        PollOutcome::BackedOff { .. } => "backed_off",
+        PollOutcome::NeedsInitialSync => "needs_initial_sync",
+        PollOutcome::ResyncRequested => "resync_requested",
+    }
+}
+
+impl Serialize for SyncCheckError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("code", self.code())?;
+        map.serialize_entry("message", &self.to_string())?;
+        map.end()
+    }
+}
+
+fn sync_runtime() -> tokio::runtime::Runtime {
+    // SyncPoller is not Send (it holds `&mut dyn Rng`), so the check-now
+    // commands run synchronously on tauri's worker pool and drive the
+    // futures on a local runtime.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("sync runtime could not be built")
+}
+
+#[tauri::command]
+pub fn account_check_now(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<CheckNowDto, SyncCheckError> {
+    let outcome = sync_runtime().block_on(state.engine().check_now(&account_id))?;
+    Ok(CheckNowDto {
+        account_id,
+        outcome: outcome_str(&outcome),
+    })
+}
+
+#[tauri::command]
+pub fn check_now_global(
+    state: State<'_, AppState>,
+) -> Result<Vec<CheckNowDto>, SyncCheckError> {
+    let entries = sync_runtime().block_on(state.engine().check_now_all())?;
+    Ok(entries
+        .iter()
+        .map(|entry| CheckNowDto::from_entry(&entry.account_id, &entry.outcome))
+        .collect())
+}
+
+impl Serialize for LazyFetchError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("code", self.code())?;
+        map.serialize_entry("message", &self.to_string())?;
+        map.end()
+    }
+}
+
+/// One thread's lazy body-fetch result (ADR 0009 step 3, #77).
+#[derive(Serialize)]
+pub struct ThreadBodiesDto {
+    pub account_id: String,
+    pub provider_thread_id: String,
+    pub outcome: &'static str,
+    pub messages: usize,
+}
+
+#[tauri::command]
+pub fn thread_fetch_bodies(
+    state: State<'_, AppState>,
+    account_id: String,
+    provider_thread_id: String,
+) -> Result<ThreadBodiesDto, LazyFetchError> {
+    let outcome = sync_runtime().block_on(
+        state
+            .engine()
+            .fetch_thread_bodies(&account_id, &provider_thread_id),
+    )?;
+    let (outcome_str, messages) = match outcome {
+        LazyFetchOutcome::Cached { messages } => ("cached", messages),
+        LazyFetchOutcome::Fetched { messages } => ("fetched", messages),
+    };
+    Ok(ThreadBodiesDto {
+        account_id,
+        provider_thread_id,
+        outcome: outcome_str,
+        messages,
+    })
+}
+
+/// One prefetched thread's result (ADR 0009 final step, #77).
+#[derive(Serialize)]
+pub struct PrefetchEntryDto {
+    pub provider_thread_id: String,
+    pub outcome: &'static str,
+    pub messages: usize,
+}
+
+/// Partial-success prefetch result: `error` carries the batch-abort reason
+/// (code `quota` when retryable backpressure exhausted) without failing the
+/// threads that were fetched before the abort.
+#[derive(Serialize)]
+pub struct ThreadPrefetchDto {
+    pub entries: Vec<PrefetchEntryDto>,
+    pub error: Option<PrefetchAbortDto>,
+}
+
+#[derive(Serialize)]
+pub struct PrefetchAbortDto {
+    code: String,
+    message: String,
+}
+
+#[tauri::command]
+pub fn thread_prefetch(
+    state: State<'_, AppState>,
+    account_id: String,
+    provider_thread_ids: Vec<String>,
+) -> Result<ThreadPrefetchDto, LazyFetchError> {
+    let report = sync_runtime().block_on(state.engine().prefetch_thread_bodies(
+        &account_id,
+        &provider_thread_ids,
+        &QuotaRetryPolicy::default(),
+    ))?;
+    let entries = report
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let (outcome, messages) = match entry.outcome {
+                LazyFetchOutcome::Cached { messages } => ("cached", messages),
+                LazyFetchOutcome::Fetched { messages } => ("fetched", messages),
+            };
+            PrefetchEntryDto {
+                provider_thread_id: entry.provider_thread_id,
+                outcome,
+                messages,
+            }
+        })
+        .collect();
+    let error = report.error.map(|error| PrefetchAbortDto {
+        code: error.code().to_owned(),
+        message: error.to_string(),
+    });
+    Ok(ThreadPrefetchDto { entries, error })
 }
