@@ -173,6 +173,36 @@ describe("App", () => {
     expect(screen.getByTestId("thread-list-retry")).toBeTruthy();
   });
 
+  it("successful_load_more_after_failure_clears_the_stale_error", async () => {
+    const cursor = {
+      latest_date_ms: threadItem.latest_date_ms,
+      thread_id: threadItem.id,
+    };
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads)
+      .mockResolvedValueOnce({ items: [threadItem], next_cursor: cursor })
+      .mockRejectedValueOnce(threadsStoreError)
+      .mockResolvedValueOnce({
+        items: [{ ...threadItem, id: "thr-2", provider_thread_id: "prov-2" }],
+        next_cursor: null,
+      });
+    render(<App />);
+    await screen.findByTestId("thread-row");
+    fireEvent.scroll(screen.getByTestId("thread-list-scroll"));
+    await waitFor(() =>
+      expect(screen.getByTestId("thread-list-error").textContent).toContain(
+        threadsStoreError.code,
+      ),
+    );
+    fireEvent.scroll(screen.getByTestId("thread-list-scroll"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("thread-list-error")).toBeNull(),
+    );
+    expect(
+      screen.getAllByTestId("thread-row").map((row) => row.dataset.threadId),
+    ).toEqual(["prov-1", "prov-2"]);
+  });
+
   it("connect_failure_shows_error_code_without_crashing", async () => {
     vi.mocked(addGmailAccount).mockRejectedValue({
       code: "missing_client_id",

@@ -103,6 +103,9 @@ export function App() {
 
   const fetchInitialPage = useCallback((accountId: string) => {
     const token = ++pageRequestRef.current;
+    // Invalidating the page request must also release the load-more guard:
+    // any in-flight load-more is now stale and must not block new fetches.
+    loadingMoreRef.current = false;
     setThreadsLoading(true);
     setThreadsError(null);
     listThreads(accountId, null)
@@ -125,6 +128,7 @@ export function App() {
       // Invalidate any in-flight page and drop the previous account's state,
       // including a stale fetch error.
       pageRequestRef.current += 1;
+      loadingMoreRef.current = false;
       setThreads([]);
       setNextCursor(null);
       setSelectedThreadId(null);
@@ -156,13 +160,14 @@ export function App() {
         if (token !== pageRequestRef.current) return;
         setThreads((prev) => [...prev, ...page.items]);
         setNextCursor(page.next_cursor);
+        setThreadsError(null);
       })
       .catch((err: unknown) => {
         if (token !== pageRequestRef.current) return;
         setThreadsError(asAccountError(err));
       })
       .finally(() => {
-        loadingMoreRef.current = false;
+        if (token === pageRequestRef.current) loadingMoreRef.current = false;
       });
   }, [activeAccountId, nextCursor]);
 
