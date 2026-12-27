@@ -305,12 +305,16 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
         if stage == Stage::Done && !cursor.completed {
             let tx = self.conn.transaction()?;
             cursor.completed = true;
+            // Re-read instead of reusing the entry snapshot: phases A–C of
+            // this run may have rewritten progress_json (notably phase C's
+            // metadata_done marker), and the stale snapshot would clobber it.
+            let progress_json = SyncStateRepo::ensure(&tx, account_id)?.progress_json;
             SyncStateRepo::save_cursor(
                 &tx,
                 account_id,
                 history_id.as_deref(),
                 Some(&serde_json::to_string(&cursor)?),
-                &state.progress_json,
+                &progress_json,
             )?;
             tx.commit()?;
         }

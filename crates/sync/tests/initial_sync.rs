@@ -960,6 +960,83 @@ async fn legacy_stage_c_resumes_at_metadata_phase_without_relisting() {
 }
 
 #[tokio::test]
+async fn flagless_cursor_heal_preserves_phase_c_metadata_marker() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    // A legacy "c" account with a flag-less cursor: phase C runs, then the
+    // completion-flag heal fires (cursor.completed == false). The heal must
+    // persist the progress phase C just wrote, not the stale entry snapshot,
+    // or metadata_done is erased and the heal re-fetches every thread forever.
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2, progress_json = ?3 WHERE account_id = ?4",
+            params![
+                "history-42",
+                r#"{"messages_fetched":3}"#,
+                r#"{"phase":"initial","stage":"c"}"#,
+                ACCOUNT_ID,
+            ],
+        )
+        .expect("seed pre-upgrade state");
+    ThreadRepo::upsert(
+        &db.conn,
+        &ThreadRecord {
+            id: format!("{ACCOUNT_ID}:t1"),
+            account_id: ACCOUNT_ID.to_owned(),
+            provider_thread_id: "t1".to_owned(),
+            subject: String::new(),
+            snippet: String::new(),
+            latest_date_ms: 0,
+            sync_order: 0,
+        },
+    )
+    .expect("seed thread");
+
+    let sink = NullSink;
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 0)
+        .with_thread(thread_with(
+            "t1",
+            vec![headered_msg("m1", "t1", "One", "snippet one", "1700000001000")],
+        ));
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("heal run must succeed");
+    }
+
+    let progress: String = db
+        .conn
+        .query_row(
+            "SELECT progress_json FROM sync_state WHERE account_id = ?1",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("progress row");
+    let parsed: serde_json::Value = serde_json::from_str(&progress).expect("progress json");
+    assert_eq!(
+        parsed["metadata_done"],
+        serde_json::json!(true),
+        "the flag heal must not clobber the marker phase C wrote"
+    );
+    let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
+    assert!(cursor.completed, "the flag heal must still set the flag");
+
+    // The marker makes the heal one-shot: a second run must fetch nothing.
+    let calls_after_first_run = fake.get_call_log().len();
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("second run must succeed");
+    }
+    assert_eq!(
+        fake.get_call_log().len(),
+        calls_after_first_run,
+        "the heal must not re-trigger once the marker survives"
+    );
+}
+
+#[tokio::test]
 async fn pre_upgrade_done_account_enriches_undated_threads() {
     let mut db = setup();
     SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
