@@ -18,7 +18,7 @@ use runegale_gmail::api::{
     MessagePart, Profile, Thread, ThreadPage,
 };
 use runegale_gmail::backoff::Rng;
-use runegale_store::{AccountRepo, LabelRepo, SyncStateRepo, open_db};
+use runegale_store::{AccountRepo, LabelRepo, PageCursor, SyncStateRepo, ThreadRepo, open_db};
 use runegale_sync::{
     MAX_POLL_INTERVAL_MS, POLL_INTERVAL_MS, PollOutcome, ProgressEvent, ProgressSink, SyncError,
     SyncHealth, SyncPoller, check_now_all, sync_health, InitialSync,
@@ -1191,6 +1191,99 @@ async fn undated_synthetic_threads_get_unique_negative_sync_orders() {
         vec![-2, -1],
         "undated synthetic threads must get unique negative sync orders"
     );
+}
+
+#[tokio::test]
+async fn synthetic_threads_across_two_batches_keep_unique_orders() {
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    fake.with_profile("h1", 1).with_thread(thread_with("t1", vec![inline_msg("m1", "t1", "one")]));
+    seed_initial(&mut db, &fake).await;
+
+    let undated = |id: &str, thread_id: &str| Message {
+        id: (*id).to_owned(),
+        thread_id: (*thread_id).to_owned(),
+        snippet: Some("snippet".to_owned()),
+        history_id: None,
+        label_ids: vec![],
+        internal_date: None,
+        payload: Some(text_part(
+            vec![header("Subject", "No date")],
+            "text/plain",
+            "body",
+        )),
+    };
+
+    let mut record1 = history_record("h2");
+    record1.messages_added.push(added(undated("m9", "t9")));
+    fake.queue_history(page(vec![record1], "h2"));
+    assert!(matches!(tick(&fake, &mut db, NOW).await, PollOutcome::Applied { .. }));
+
+    // Batch 2 mixes a dated and an undated synthetic thread. HashMap order
+    // is arbitrary, but t9 already owns -1, so t10 must land on -2 either
+    // way and t9 must keep its order.
+    let mut record2 = history_record("h3");
+    record2.messages_added.push(added(dated_msg(
+        "m10",
+        "t10",
+        "Dated",
+        "snippet ten",
+        "1700000003000",
+        "body ten",
+    )));
+    record2.messages_added.push(added(undated("m11", "t9")));
+    fake.queue_history(page(vec![record2], "h3"));
+    assert!(matches!(
+        tick(&fake, &mut db, NOW + 60_000).await,
+        PollOutcome::Applied { .. }
+    ));
+
+    let mut stmt = db
+        .conn
+        .prepare(
+            "SELECT provider_thread_id, latest_date_ms, sync_order FROM threads
+             WHERE account_id = ?1",
+        )
+        .expect("prepare");
+    let by_thread: HashMap<String, (i64, i64)> = stmt
+        .query_map(params![ACCOUNT_ID], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+            ))
+        })
+        .expect("query threads")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(by_thread.get("t1").copied(), Some((1700000000000, 0)));
+    assert_eq!(
+        by_thread.get("t9").copied(),
+        Some((0, -1)),
+        "the undated synthetic thread must keep its order across batches"
+    );
+    assert_eq!(
+        by_thread.get("t10").copied(),
+        Some((1700000003000, -2)),
+        "a dated synthetic thread must not collide with phase B's 0..n-1 numbering"
+    );
+
+    // The unique (date, order) keys must page without skipping rows.
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let items = ThreadRepo::list_items(&db.conn, ACCOUNT_ID, None, 1, cursor.as_ref())
+            .expect("page");
+        if items.is_empty() {
+            break;
+        }
+        let last = items.last().expect("non-empty page");
+        seen.push(last.provider_thread_id.clone());
+        cursor = Some(PageCursor {
+            latest_date_ms: last.latest_date_ms,
+            sync_order: last.sync_order,
+        });
+    }
+    assert_eq!(seen, vec!["t10", "t1", "t9"], "date DESC, then order ASC");
 }
 
 #[tokio::test]

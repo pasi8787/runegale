@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use rusqlite::Connection;
-use runegale_store::open_db;
+use rusqlite::{params, Connection};
+use runegale_store::{PageCursor, ThreadRepo, migrations, open_db};
 
 struct TempDb {
     #[expect(dead_code, reason = "owns the TempDir for the test's lifetime")]
@@ -241,4 +241,107 @@ fn opening_twice_is_idempotent() {
             .expect("count accounts");
         assert_eq!(accounts, 1, "data must survive reopen");
     }
+}
+
+#[test]
+fn migration_0004_backfills_unique_sync_orders_for_upgraded_installs() {
+    let db = TempDb::new();
+    let conn = Connection::open(db.path()).expect("open raw db");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY NOT NULL,
+            applied_at_ms INTEGER NOT NULL DEFAULT (strftime('%s', 'now') * 1000)
+        );",
+    )
+    .expect("schema_migrations");
+    // Replay only the pre-ADR-0010 migrations, as an upgraded install has.
+    for (name, sql) in migrations() {
+        if *name == "0004_thread_sync_order" {
+            break;
+        }
+        conn.execute_batch(sql).expect("apply earlier migration");
+        conn.execute(
+            "INSERT INTO schema_migrations (name) VALUES (?1)",
+            params![name],
+        )
+        .expect("record migration");
+    }
+    conn.execute(
+        "INSERT INTO accounts (id, provider, email, display_name, status)
+         VALUES ('acc-1', 'gmail', 'alice@example.com', 'Alice', 'up_to_date'),
+                ('acc-2', 'gmail', 'bob@example.com', 'Bob', 'up_to_date')",
+        [],
+    )
+    .expect("seed accounts");
+    // Old builds stored list-order threads with no date and no order column.
+    for (account_id, provider_thread_id) in [
+        ("acc-1", "t-a"),
+        ("acc-1", "t-b"),
+        ("acc-1", "t-c"),
+        ("acc-2", "t-x"),
+    ] {
+        conn.execute(
+            "INSERT INTO threads (id, account_id, provider_thread_id, subject)
+             VALUES (?1, ?2, ?3, 'legacy body')",
+            params![
+                format!("{account_id}:{provider_thread_id}"),
+                account_id,
+                provider_thread_id
+            ],
+        )
+        .expect("seed thread");
+    }
+    conn.execute_batch(
+        migrations()
+            .iter()
+            .find(|(name, _)| *name == "0004_thread_sync_order")
+            .expect("0004 exists")
+            .1,
+    )
+    .expect("apply 0004");
+
+    // Every account's rows must get unique orders in insertion order; the
+    // shared DEFAULT of 0 would tie them all on the (date, order) key and
+    // break keyset pagination.
+    let mut stmt = conn
+        .prepare(
+            "SELECT account_id, provider_thread_id, sync_order FROM threads
+             ORDER BY account_id, sync_order",
+        )
+        .expect("prepare");
+    let orders: Vec<(String, String, i64)> = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+        })
+        .expect("query orders")
+        .map(|row| row.expect("order row"))
+        .collect();
+    assert_eq!(
+        orders,
+        vec![
+            ("acc-1".to_owned(), "t-a".to_owned(), 0),
+            ("acc-1".to_owned(), "t-b".to_owned(), 1),
+            ("acc-1".to_owned(), "t-c".to_owned(), 2),
+            ("acc-2".to_owned(), "t-x".to_owned(), 0),
+        ]
+    );
+
+    // Keyset paging over the migrated rows must visit every thread: with all
+    // dates at 0 the (date, order) key is exactly what the backfill fixes.
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = ThreadRepo::list_items(&conn, "acc-1", None, 1, cursor.as_ref())
+            .expect("page");
+        if page.is_empty() {
+            break;
+        }
+        let last = page.last().expect("non-empty page");
+        seen.push(last.provider_thread_id.clone());
+        cursor = Some(PageCursor {
+            latest_date_ms: last.latest_date_ms,
+            sync_order: last.sync_order,
+        });
+    }
+    assert_eq!(seen, vec!["t-a", "t-b", "t-c"]);
 }

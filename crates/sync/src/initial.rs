@@ -234,6 +234,14 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
         let query = self.query;
         let page_size = self.page_size;
 
+        // Pre-ADR-0010 installs completed with every row at latest_date_ms = 0
+        // (threads.list is index-only), so a "done" account whose rows stayed
+        // undated must be downgraded to stage C; otherwise no writer is left
+        // to ever fetch display metadata and the list stays date-less forever.
+        if stage == Stage::Done && has_undated_threads(self.conn, account_id)? {
+            stage = Stage::C;
+        }
+
         if stage < Stage::B {
             let (hid, cur) = run_phase_a(api, sink, account_id, self.conn).await?;
             history_id = Some(hid);
@@ -477,6 +485,15 @@ pub(crate) fn thread_record(account_id: &str, thread: &Thread) -> ThreadRecord {
     }
 }
 
+fn has_undated_threads(conn: &Connection, account_id: &str) -> Result<bool, SyncError> {
+    let undated: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM threads WHERE account_id = ?1 AND latest_date_ms = 0",
+        params![account_id],
+        |row| row.get(0),
+    )?;
+    Ok(undated > 0)
+}
+
 /// ADR 0010 phase C: `threads.get(format=metadata)` per undated thread in
 /// list order. Rows gain their date immediately, so the list fills
 /// top-down and an interrupted run resumes by simply re-querying the
@@ -501,7 +518,20 @@ async fn run_phase_c<A: GmailApi>(
              ORDER BY sync_order ASC",
         )?;
         let rows = stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
-        rows.filter_map(Result::ok).collect()
+        let mut undated_ids = Vec::new();
+        for row in rows {
+            match row {
+                Ok(provider_thread_id) => undated_ids.push(provider_thread_id),
+                // Silently dropping a row would strand a thread with no date
+                // and no order until the next full resync, so surface it.
+                Err(err) => tracing::warn!(
+                    account_id,
+                    %err,
+                    "phase C snapshot: unreadable thread row skipped",
+                ),
+            }
+        }
+        undated_ids
     };
     let total_estimate = undated_ids.len() as u64;
     sink.on_progress(ProgressEvent {

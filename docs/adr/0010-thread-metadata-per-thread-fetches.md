@@ -24,6 +24,15 @@ misreporting progress totals.
   top-down during phase C and resumes correctly after a crash (the undated set
   only shrinks).
 - Bodies stay lazy (ADR 0009 step 3 unchanged).
+- Threads created by incremental history (synthetic records) receive unique
+  negative `sync_order` values, dated or undated alike: their
+  `(latest_date_ms, sync_order)` key must stay unique against phase B's
+  0..n-1 numbering or keyset pagination skips rows.
+- Upgraded installs: migration 0004 backfills `sync_order` per account in
+  insertion order, and the runtime detects accounts that completed with
+  stage `"done"` but still hold undated rows (pre-ADR-0010 builds stored
+  every thread date-less) and downgrades them to phase C — otherwise no
+  writer would remain to fetch their display metadata.
 - Quota: `threads.get` metadata costs a fraction of the 120-unit full format
   (unpublished; budgeted at ≤40 units conservatively), so phase C paces at a
   conservative constant rate per call and relies on the existing quota-aware
@@ -54,4 +63,6 @@ misreporting progress totals.
   instead of thread id.
 - The legacy stage `"c"` (the removed full-body phase C) resumes at the new
   metadata phase C, which is exactly the state those accounts are in: full
-  thread index, no metadata.
+  thread index, no metadata. Pre-upgrade `"done"` accounts are downgraded to
+  phase C at runtime (see above); the completed-cursor flag survives the
+  heal, so polling proceeds and the heal runs once.

@@ -945,6 +945,187 @@ async fn legacy_stage_c_resumes_at_metadata_phase_without_relisting() {
 }
 
 #[tokio::test]
+async fn pre_upgrade_done_account_enriches_undated_threads() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    // A pre-ADR-0010 build finished with stage 'done' and a completed cursor
+    // but left every thread at latest_date_ms = 0 (threads.list is
+    // index-only). The runtime repair must downgrade to stage C; otherwise
+    // no writer is left to fetch display metadata.
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2, progress_json = ?3 WHERE account_id = ?4",
+            params![
+                "history-42",
+                r#"{"completed":true}"#,
+                r#"{"phase":"initial","stage":"done"}"#,
+                ACCOUNT_ID,
+            ],
+        )
+        .expect("seed pre-upgrade state");
+    for (provider_id, sync_order) in [("t1", 0), ("t2", 1)] {
+        ThreadRepo::upsert(
+            &db.conn,
+            &ThreadRecord {
+                id: format!("{ACCOUNT_ID}:{provider_id}"),
+                account_id: ACCOUNT_ID.to_owned(),
+                provider_thread_id: provider_id.to_owned(),
+                subject: String::new(),
+                snippet: String::new(),
+                latest_date_ms: 0,
+                sync_order,
+            },
+        )
+        .expect("seed thread");
+    }
+
+    let sink = RecordingSink::default();
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 0)
+        .with_thread(thread_with(
+            "t1",
+            vec![headered_msg("m1", "t1", "One", "snippet one", "1700000001000")],
+        ))
+        .with_thread(thread_with(
+            "t2",
+            vec![headered_msg("m2", "t2", "Two", "snippet two", "1700000002000")],
+        ));
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("heal run must succeed")
+    };
+    assert_eq!(report.history_id.as_deref(), Some("history-42"));
+    assert_eq!(
+        fake.list_call_count(),
+        0,
+        "a completed index must not be re-listed"
+    );
+    assert_eq!(
+        fake.get_call_log(),
+        vec!["t1".to_owned(), "t2".to_owned()],
+        "stage 'done' accounts with undated rows must be downgraded to phase C"
+    );
+    let dated: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM threads WHERE account_id = ?1 AND latest_date_ms > 0",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(dated, 2, "upgraded rows must gain their display metadata");
+
+    // Phase C progress must report the undated backlog as its total and
+    // count up as threads are enriched, so the UI shows real progress.
+    let metadata_events: Vec<(u64, u64)> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.phase == InitialPhase::ThreadMetadata)
+        .map(|e| (e.fetched, e.total_estimate))
+        .collect();
+    assert_eq!(metadata_events, vec![(0, 2), (1, 2), (2, 2)]);
+
+    // The heal must not disturb the completion flag: the stage returns to
+    // 'done' and polling proceeds.
+    let progress: String = db
+        .conn
+        .query_row(
+            "SELECT progress_json FROM sync_state WHERE account_id = ?1",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("progress row");
+    assert_eq!(progress, r#"{"phase":"initial","stage":"done"}"#);
+    let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
+    assert!(cursor.completed, "the completion flag must survive the heal");
+
+    let outcome = {
+        let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
+        poller.tick(NOW).await
+    };
+    assert_eq!(outcome.expect("tick must succeed"), PollOutcome::UpToDate);
+    assert_eq!(fake.history_call_count(), 1);
+}
+
+#[tokio::test]
+async fn phase_c_resume_enriches_only_still_undated_threads() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2, progress_json = ?3 WHERE account_id = ?4",
+            params![
+                "history-42",
+                r#"{"completed":true}"#,
+                r#"{"phase":"initial","stage":"c"}"#,
+                ACCOUNT_ID,
+            ],
+        )
+        .expect("seed interrupted phase C");
+    // t1 was enriched before the interruption, t2 was not.
+    ThreadRepo::upsert(
+        &db.conn,
+        &ThreadRecord {
+            id: format!("{ACCOUNT_ID}:t1"),
+            account_id: ACCOUNT_ID.to_owned(),
+            provider_thread_id: "t1".to_owned(),
+            subject: "One".to_owned(),
+            snippet: "snippet one".to_owned(),
+            latest_date_ms: 1700000001000,
+            sync_order: 0,
+        },
+    )
+    .expect("seed enriched thread");
+    ThreadRepo::upsert(
+        &db.conn,
+        &ThreadRecord {
+            id: format!("{ACCOUNT_ID}:t2"),
+            account_id: ACCOUNT_ID.to_owned(),
+            provider_thread_id: "t2".to_owned(),
+            subject: String::new(),
+            snippet: String::new(),
+            latest_date_ms: 0,
+            sync_order: 1,
+        },
+    )
+    .expect("seed undated thread");
+
+    let sink = RecordingSink::default();
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 0)
+        .with_thread(thread_with(
+            "t2",
+            vec![headered_msg("m2", "t2", "Two", "snippet two", "1700000002000")],
+        ));
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("resume must succeed");
+    }
+    assert_eq!(
+        fake.get_call_log(),
+        vec!["t2".to_owned()],
+        "an interrupted phase C must not re-fetch threads that already gained dates"
+    );
+    let metadata_events: Vec<(u64, u64)> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.phase == InitialPhase::ThreadMetadata)
+        .map(|e| (e.fetched, e.total_estimate))
+        .collect();
+    assert_eq!(
+        metadata_events,
+        vec![(0, 1), (1, 1)],
+        "phase C totals must reflect the still-undated backlog, not the full index"
+    );
+}
+
+#[tokio::test]
 async fn null_initial_cursor_blocks_incremental_polling() {
     let mut db = setup();
     SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
