@@ -1,12 +1,15 @@
 // Pure UI-state selection (#65): no browser APIs, no React, no IPC — the
 // whole state table is reviewable as inputs -> one state.
 //
-// Machine status codes cross the IPC boundary as strings; they mirror
-// `AccountStatus::as_str` in crates/domain.
+// Integration contract for the shell (#66): `network_offline` is a banner
+// state, not a replacement for the panes — cached mail must stay rendered
+// while it is selected.
+
+import type { AccountStatus } from "../ipc/client";
 
 // Machine codes are multi-segment slugs on purpose: the i18n hardcoded-string
-// scanner treats single words as copy shapes, and these values never render —
-// components own the user-visible text.
+// scanner treats single words as copy shapes; the shell maps each code to
+// catalog copy, it never renders a code.
 export type UiState =
   | "no_accounts"
   | "sync_in_progress"
@@ -19,18 +22,21 @@ export type UiState =
 export interface AccountSummary {
   id: string;
   email: string;
-  status: string;
+  status: AccountStatus;
 }
 
+// Mirrors `SyncProgressPayload` (crates/sync/src/progress.rs) field for
+// field so #66 can feed `sync://progress` events in without an adapter.
 export interface SyncProgressSummary {
-  phase: string;
+  phase: "profile_labels" | "thread_index";
   fetched: number;
-  total: number;
+  total_estimate: number;
 }
 
 export interface StateMachineSelection {
+  // Must name the account whenever more than one exists; a single account
+  // is selected implicitly until account switching lands.
   accountId?: string;
-  location?: string | null;
   threadId?: string | null;
   // Threads currently loaded for the selected location; 0/undefined means
   // the list has not been populated yet.
@@ -48,7 +54,7 @@ export interface StateMachineInput {
   selection: StateMachineSelection;
 }
 
-function isInErrorState(status: string): boolean {
+function isInErrorState(status: AccountStatus): boolean {
   return status === "reauth_required" || status === "error";
 }
 

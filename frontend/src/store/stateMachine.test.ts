@@ -48,7 +48,7 @@ describe("selectState", () => {
       selectState(
         input({
           accounts: [healthy()],
-          syncStatus: { "acc-1": { phase: "thread_index", fetched: 3, total: 10 } },
+          syncStatus: { "acc-1": { phase: "thread_index", fetched: 3, total_estimate: 10 } },
           selection: { threadCount: 0 },
         }),
       ),
@@ -58,7 +58,7 @@ describe("selectState", () => {
       selectState(
         input({
           accounts: [syncing],
-          syncStatus: { "acc-1": { phase: "thread_index", fetched: 3, total: 10 } },
+          syncStatus: { "acc-1": { phase: "thread_index", fetched: 3, total_estimate: 10 } },
           selection: { threadCount: 4 },
         }),
       ),
@@ -67,6 +67,12 @@ describe("selectState", () => {
     expect(
       selectState(input({ accounts: [healthy()], selection: { threadCount: 0 } })),
     ).toBe("empty_location");
+    // Order pinned: an unfinished initial sync outranks the offline banner.
+    expect(
+      selectState(
+        input({ accounts: [syncing], online: false, selection: { threadCount: 0 } }),
+      ),
+    ).toBe("sync_in_progress");
   });
 
   it("offline_selects_offline_but_reading_stays_available", () => {
@@ -107,6 +113,16 @@ describe("selectState", () => {
         input({
           accounts: [{ ...broken, status: "error" }, fine],
           selection: { accountId: "acc-2", threadCount: 7 },
+        }),
+      ),
+    ).toBe("content_ready");
+    // Pinned: with several accounts and no explicit selection, no account's
+    // error is attributed — the shell must name the selected account.
+    expect(
+      selectState(
+        input({
+          accounts: [broken, fine],
+          selection: { accountId: undefined, threadCount: 7 },
         }),
       ),
     ).toBe("content_ready");
