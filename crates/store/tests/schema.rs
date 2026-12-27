@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 use runegale_store::{PageCursor, ThreadRepo, migrations, open_db};
@@ -344,4 +345,74 @@ fn migration_0004_backfills_unique_sync_orders_for_upgraded_installs() {
         });
     }
     assert_eq!(seen, vec!["t-a", "t-b", "t-c"]);
+}
+
+#[test]
+fn migration_0004_backfill_stays_linear_at_scale() {
+    let db = TempDb::new();
+    let conn = Connection::open(db.path()).expect("open raw db");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY NOT NULL,
+            applied_at_ms INTEGER NOT NULL DEFAULT (strftime('%s', 'now') * 1000)
+        );",
+    )
+    .expect("schema_migrations");
+    for (name, sql) in migrations() {
+        if *name == "0004_thread_sync_order" {
+            break;
+        }
+        conn.execute_batch(sql).expect("apply earlier migration");
+        conn.execute("INSERT INTO schema_migrations (name) VALUES (?1)", params![name])
+            .expect("record migration");
+    }
+    conn.execute(
+        "INSERT INTO accounts (id, provider, email, display_name, status)
+         VALUES ('acc-big', 'gmail', 'big@example.com', 'Big', 'up_to_date')",
+        [],
+    )
+    .expect("seed account");
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO threads (id, account_id, provider_thread_id, subject)
+             VALUES (?1, 'acc-big', ?2, 'legacy body')",
+        )
+        .expect("prepare");
+    // One transaction keeps the seed fast; only the migration itself is timed.
+    conn.execute_batch("BEGIN").expect("begin seed");
+    for i in 0..40_000 {
+        stmt.execute(params![format!("acc-big:t-{i}"), format!("t-{i}")])
+            .expect("seed thread");
+    }
+    conn.execute_batch("COMMIT").expect("commit seed");
+    drop(stmt);
+
+    let sql = migrations()
+        .iter()
+        .find(|(name, _)| *name == "0004_thread_sync_order")
+        .expect("0004 exists")
+        .1;
+    let started = Instant::now();
+    conn.execute_batch(sql).expect("apply 0004");
+    // The correlated COUNT(*) subquery this replaced was quadratic (~53 s at
+    // 40k rows); the window-function backfill must stay comfortably linear.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "0004 backfill must stay linear; took {:?}",
+        started.elapsed()
+    );
+
+    let (count, distinct, min_order, max_order): (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT sync_order), MIN(sync_order), MAX(sync_order)
+             FROM threads WHERE account_id = 'acc-big'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("check orders");
+    assert_eq!(
+        (count, distinct, min_order, max_order),
+        (40_000, 40_000, 0, 39_999),
+        "40k rows must get unique 0..n-1 orders in insertion order"
+    );
 }

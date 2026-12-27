@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use runegale_domain::{AccountStatus, ApiError, ApiErrorCode};
 use runegale_gmail::api::{
@@ -60,20 +60,23 @@ pub fn sync_health(backoff_until_ms: Option<i64>, now_ms: i64) -> SyncHealth {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct IncrementalProgress {
-    phase: &'static str,
-    attempts: u32,
-    persistent_attempts: u32,
-}
-
-fn incremental_progress_json(attempts: u32, persistent_attempts: u32) -> String {
-    serde_json::to_string(&IncrementalProgress {
-        phase: "incremental",
-        attempts,
-        persistent_attempts,
-    })
-    .expect("progress json is always serializable")
+// The poller rewrites progress_json on every tick, so it must merge into the
+// stored object instead of replacing it: the initial sync keeps phase, stage,
+// and metadata_done there, and clobbering them would erase the one-shot
+// ADR-0010 heal state and misread the account as un-synced.
+fn incremental_progress_json(existing: &str, attempts: u32, persistent_attempts: u32) -> String {
+    let mut value = serde_json::from_str::<serde_json::Value>(existing)
+        .ok()
+        .filter(|value| value.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let map = value.as_object_mut().expect("object value");
+    map.insert("phase".to_owned(), serde_json::json!("incremental"));
+    map.insert("attempts".to_owned(), serde_json::json!(attempts));
+    map.insert(
+        "persistent_attempts".to_owned(),
+        serde_json::json!(persistent_attempts),
+    );
+    serde_json::to_string(&value).expect("progress json is always serializable")
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -178,7 +181,7 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             self.account_id,
             Some(&new_history_id),
             state.initial_cursor_json.as_deref(),
-            &incremental_progress_json(0, 0),
+            &incremental_progress_json(&state.progress_json, 0, 0),
         )?;
         SyncStateRepo::set_backoff_until(&tx, self.account_id, None)?;
         tx.commit()?;
@@ -332,7 +335,7 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             self.account_id,
             state.history_id.as_deref(),
             state.initial_cursor_json.as_deref(),
-            &incremental_progress_json(attempts, persistent_attempts),
+            &incremental_progress_json(&state.progress_json, attempts, persistent_attempts),
         )?;
         AccountRepo::set_status(self.conn, self.account_id, AccountStatus::Syncing)?;
         tracing::warn!(
@@ -522,7 +525,33 @@ mod tests {
     use runegale_domain::{Account, AccountStatus, Provider};
     use runegale_store::{AccountRepo, SyncStateRepo, open_db};
 
-    use super::load_progress;
+    use super::{incremental_progress_json, load_progress};
+
+    #[test]
+    fn incremental_progress_merge_preserves_initial_sync_fields() {
+        let merged = incremental_progress_json(
+            r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+            2,
+            1,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(parsed["phase"], serde_json::json!("incremental"));
+        assert_eq!(parsed["stage"], serde_json::json!("done"));
+        assert_eq!(parsed["metadata_done"], serde_json::json!(true));
+        assert_eq!(parsed["attempts"], serde_json::json!(2));
+        assert_eq!(parsed["persistent_attempts"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn incremental_progress_merge_tolerates_missing_or_invalid_existing() {
+        for existing in ["", "not json", "null", "[]", "{}"] {
+            let merged = incremental_progress_json(existing, 0, 0);
+            let parsed: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+            assert_eq!(parsed["phase"], serde_json::json!("incremental"));
+            assert_eq!(parsed["attempts"], serde_json::json!(0));
+            assert_eq!(parsed["persistent_attempts"], serde_json::json!(0));
+        }
+    }
 
     #[test]
     fn legacy_progress_json_loads_with_defaults() {

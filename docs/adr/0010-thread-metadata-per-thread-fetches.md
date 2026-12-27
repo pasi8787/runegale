@@ -32,7 +32,19 @@ misreporting progress totals.
   insertion order, and the runtime detects accounts that completed with
   stage `"done"` but still hold undated rows (pre-ADR-0010 builds stored
   every thread date-less) and downgrades them to phase C — otherwise no
-  writer would remain to fetch their display metadata.
+  writer would remain to fetch their display metadata. The heal is
+  one-shot: completing phase C writes a `metadata_done` marker into the
+  progress state, so rows phase C can never date (threads deleted
+  server-side — skipped with a warning rather than failing the run — or
+  threads without `internalDate`) do not re-trigger the heal on every
+  start; they stay date-less until the next full resync prunes them.
+- The `metadata_done` marker must survive the incremental poller, which
+  rewrites `progress_json` on every tick: the poller merges its attempt
+  counters into the stored object instead of replacing it, and the initial
+  sync treats a non-initial phase plus a persisted history id and a
+  completed cursor as the durable completion signal. Without this, a
+  restarted app would misread the poller's schema as "stage A" and re-sync
+  — and re-fetch metadata for — every account on every start.
 - Quota: `threads.get` metadata costs a fraction of the 120-unit full format
   (unpublished; budgeted at ≤40 units conservatively), so phase C paces at a
   conservative constant rate per call and relies on the existing quota-aware
@@ -65,4 +77,5 @@ misreporting progress totals.
   metadata phase C, which is exactly the state those accounts are in: full
   thread index, no metadata. Pre-upgrade `"done"` accounts are downgraded to
   phase C at runtime (see above); the completed-cursor flag survives the
-  heal, so polling proceeds and the heal runs once.
+  heal, so polling proceeds, and the `metadata_done` marker written when
+  phase C completes makes the heal one-shot.

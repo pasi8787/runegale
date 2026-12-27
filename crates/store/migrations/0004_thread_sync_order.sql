@@ -11,8 +11,13 @@ CREATE INDEX idx_threads_order ON threads (account_id, latest_date_ms DESC, sync
 -- and no order, so the shared DEFAULT of 0 would tie every migrated row on
 -- the same (date, order) key and break keyset pagination. Number rows per
 -- account in insertion order; rowid ASC is the order threads.list returned
--- them.
-UPDATE threads SET sync_order = (
-    SELECT COUNT(*) FROM threads o
-    WHERE o.account_id = threads.account_id AND o.rowid <= threads.rowid
-) - 1;
+-- them. The window function keeps the backfill linear; the correlated
+-- COUNT(*) subquery it replaces was quadratic (~53 s at 40k rows).
+UPDATE threads
+SET sync_order = numbered.sync_order
+FROM (
+    SELECT rowid AS thread_rowid,
+           ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY rowid) - 1 AS sync_order
+    FROM threads
+) AS numbered
+WHERE threads.rowid = numbered.thread_rowid;

@@ -7,7 +7,7 @@ use encoding_rs::Encoding;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use runegale_domain::ApiError;
+use runegale_domain::{ApiError, ApiErrorCode};
 use runegale_gmail::api::{
     GmailApi, Message, MessageFormat, MessageHeader, MessagePart, Thread, ThreadPage,
     DEFAULT_PAGE_SIZE,
@@ -142,6 +142,11 @@ struct ProgressState {
     phase: String,
     #[serde(default)]
     stage: Stage,
+    // Set once phase C completed for the current thread index. Rows phase C
+    // can never date (server-side deletions, threads without internalDate)
+    // would otherwise re-trigger the heal on every start.
+    #[serde(default)]
+    metadata_done: bool,
 }
 
 fn default_phase() -> String {
@@ -219,6 +224,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             serde_json::from_str(&state.progress_json).unwrap_or_else(|_| ProgressState {
                 phase: PHASE_INITIAL.to_string(),
                 stage: Stage::A,
+                metadata_done: false,
             });
         let mut stage = progress.stage;
         let mut history_id = state.history_id.clone();
@@ -227,6 +233,15 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+
+        // Once incremental sync takes over, the poller rewrites progress_json
+        // with its own schema, so the stored stage cannot signal completion
+        // anymore. A non-initial phase plus a persisted history id and a
+        // completed cursor are the durable signal that the index is synced;
+        // only the one-shot ADR-0010 metadata heal may remain.
+        if progress.phase != PHASE_INITIAL && history_id.is_some() && cursor.completed {
+            stage = Stage::Done;
+        }
 
         let account_id = self.account_id;
         let api = self.api;
@@ -238,7 +253,12 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
         // (threads.list is index-only), so a "done" account whose rows stayed
         // undated must be downgraded to stage C; otherwise no writer is left
         // to ever fetch display metadata and the list stays date-less forever.
-        if stage == Stage::Done && has_undated_threads(self.conn, account_id)? {
+        // The marker keeps the heal one-shot: rows phase C cannot date stay
+        // date-less instead of re-running the heal on every start.
+        if stage == Stage::Done
+            && !progress.metadata_done
+            && has_undated_threads(self.conn, account_id)?
+        {
             stage = Stage::C;
         }
 
@@ -359,6 +379,7 @@ async fn run_phase_a<A: GmailApi>(
     let progress = ProgressState {
         phase: PHASE_INITIAL.to_string(),
         stage: Stage::B,
+        metadata_done: false,
     };
     SyncStateRepo::save_cursor(
         &tx,
@@ -441,6 +462,8 @@ async fn run_phase_b<A: GmailApi>(
         let progress = ProgressState {
             phase: PHASE_INITIAL.to_string(),
             stage: if finalizing { Stage::C } else { Stage::B },
+            // Phase B completing implies phase C has not run for this index.
+            metadata_done: false,
         };
         SyncStateRepo::save_cursor(
             &tx,
@@ -545,10 +568,27 @@ async fn run_phase_c<A: GmailApi>(
         if fetched > 0 {
             tokio::time::sleep(pace).await;
         }
-        let thread = with_quota_retry(&policy, || {
+        let thread = match with_quota_retry(&policy, || {
             api.get_thread(&provider_thread_id, MessageFormat::Metadata)
         })
-        .await?;
+        .await
+        {
+            Ok(thread) => thread,
+            Err(error) if error.code() == ApiErrorCode::NotFound => {
+                // The thread was deleted server-side after the index was
+                // built. Failing the run would block polling forever and the
+                // heal would retry it on every start; leave the row date-less
+                // and let the next full resync prune it.
+                tracing::warn!(
+                    account_id,
+                    provider_thread_id = %provider_thread_id,
+                    code = error.code().as_str(),
+                    "phase C: thread is gone from the server; left date-less",
+                );
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let tx = conn.transaction()?;
         ThreadRepo::upsert(&tx, &thread_record(account_id, &thread))?;
         for message in &thread.messages {
@@ -566,6 +606,7 @@ async fn run_phase_c<A: GmailApi>(
     let progress = ProgressState {
         phase: PHASE_INITIAL.to_string(),
         stage: Stage::Done,
+        metadata_done: true,
     };
     SyncStateRepo::save_cursor(
         &tx,

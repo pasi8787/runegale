@@ -36,6 +36,7 @@ struct FakeState {
     thread_ids: Vec<String>,
     fail_list_on_call: Option<usize>,
     repeat_page_token: Option<String>,
+    not_found_gets: Vec<String>,
     list_calls: usize,
     get_calls: Vec<String>,
     history_calls: usize,
@@ -92,6 +93,11 @@ impl FakeGmailApi {
 
     fn repeat_page_token(mut self, token: &str) -> Self {
         self.state.get_mut().unwrap().repeat_page_token = Some((*token).to_owned());
+        self
+    }
+
+    fn with_get_not_found(mut self, id: &str) -> Self {
+        self.state.get_mut().unwrap().not_found_gets.push((*id).to_owned());
         self
     }
 
@@ -159,6 +165,11 @@ impl GmailApi for FakeGmailApi {
     async fn get_thread(&self, id: &str, _format: MessageFormat) -> Result<Thread, ApiError> {
         let mut st = self.state.lock().unwrap();
         st.get_calls.push((*id).to_owned());
+        if st.not_found_gets.iter().any(|gone| gone == id) {
+            let mut params = BTreeMap::new();
+            params.insert("resource".to_owned(), "thread".to_owned());
+            return Err(ApiError::new(ApiErrorCode::NotFound, params));
+        }
         st.threads.get(id).cloned().ok_or_else(network_error)
     }
 
@@ -565,7 +576,11 @@ async fn initial_sync_fetches_thread_metadata_but_never_stores_bodies() {
             |r| r.get(0),
         )
         .expect("progress row");
-    assert_eq!(progress, r#"{"phase":"initial","stage":"done"}"#);
+    assert_eq!(
+        progress,
+        r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+        "a completed metadata pass must be marked done"
+    );
 }
 
 #[tokio::test]
@@ -1038,7 +1053,11 @@ async fn pre_upgrade_done_account_enriches_undated_threads() {
             |r| r.get(0),
         )
         .expect("progress row");
-    assert_eq!(progress, r#"{"phase":"initial","stage":"done"}"#);
+    assert_eq!(
+        progress,
+        r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+        "the heal must mark the metadata pass done so it runs once"
+    );
     let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
     assert!(cursor.completed, "the completion flag must survive the heal");
 
@@ -1048,6 +1067,88 @@ async fn pre_upgrade_done_account_enriches_undated_threads() {
     };
     assert_eq!(outcome.expect("tick must succeed"), PollOutcome::UpToDate);
     assert_eq!(fake.history_call_count(), 1);
+
+    // The marker makes the heal one-shot: a second run sees a done account
+    // whose metadata pass completed and must not re-fetch anything.
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("second run must succeed");
+    }
+    assert_eq!(
+        fake.get_call_log(),
+        vec!["t1".to_owned(), "t2".to_owned()],
+        "the heal must not re-trigger once the metadata pass is marked done"
+    );
+}
+
+#[tokio::test]
+async fn pre_fix_ticked_account_heals_undated_threads_without_resync() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    // An install whose poller already ticked before the progress-merge fix:
+    // progress_json carries the incremental schema while threads stayed
+    // undated. The durable completion signal (history id + completed cursor)
+    // must route the account to the one-shot heal instead of a full re-sync.
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2, progress_json = ?3 WHERE account_id = ?4",
+            params![
+                "history-42",
+                r#"{"completed":true}"#,
+                r#"{"phase":"incremental","attempts":0,"persistent_attempts":0}"#,
+                ACCOUNT_ID,
+            ],
+        )
+        .expect("seed pre-fix state");
+    ThreadRepo::upsert(
+        &db.conn,
+        &ThreadRecord {
+            id: format!("{ACCOUNT_ID}:t1"),
+            account_id: ACCOUNT_ID.to_owned(),
+            provider_thread_id: "t1".to_owned(),
+            subject: String::new(),
+            snippet: String::new(),
+            latest_date_ms: 0,
+            sync_order: 0,
+        },
+    )
+    .expect("seed thread");
+
+    let sink = RecordingSink::default();
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 0)
+        .with_thread(thread_with(
+            "t1",
+            vec![headered_msg("m1", "t1", "One", "snippet one", "1700000001000")],
+        ));
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("heal run must succeed")
+    };
+    assert_eq!(report.history_id.as_deref(), Some("history-42"));
+    assert_eq!(
+        fake.list_call_count(),
+        0,
+        "a ticked account must not re-list its threads"
+    );
+    assert_eq!(
+        fake.history_call_count(),
+        0,
+        "the heal must not re-run phase A"
+    );
+    assert_eq!(fake.get_call_log(), vec!["t1".to_owned()]);
+    let progress: String = db
+        .conn
+        .query_row(
+            "SELECT progress_json FROM sync_state WHERE account_id = ?1",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("progress row");
+    let parsed: serde_json::Value = serde_json::from_str(&progress).expect("progress json");
+    assert_eq!(parsed["metadata_done"], serde_json::json!(true));
 }
 
 #[tokio::test]
@@ -1122,6 +1223,122 @@ async fn phase_c_resume_enriches_only_still_undated_threads() {
         metadata_events,
         vec![(0, 1), (1, 1)],
         "phase C totals must reflect the still-undated backlog, not the full index"
+    );
+}
+
+#[tokio::test]
+async fn phase_c_tolerates_threads_deleted_server_side() {
+    let mut db = setup();
+    SyncStateRepo::ensure(&db.conn, ACCOUNT_ID).expect("sync state row");
+    db.conn
+        .execute(
+            "UPDATE sync_state SET history_id = ?1, initial_cursor_json = ?2, progress_json = ?3 WHERE account_id = ?4",
+            params![
+                "history-42",
+                r#"{"completed":true}"#,
+                r#"{"phase":"initial","stage":"done"}"#,
+                ACCOUNT_ID,
+            ],
+        )
+        .expect("seed pre-upgrade state");
+    for (provider_id, sync_order) in [("t1", 0), ("t2", 1)] {
+        ThreadRepo::upsert(
+            &db.conn,
+            &ThreadRecord {
+                id: format!("{ACCOUNT_ID}:{provider_id}"),
+                account_id: ACCOUNT_ID.to_owned(),
+                provider_thread_id: provider_id.to_owned(),
+                subject: String::new(),
+                snippet: String::new(),
+                latest_date_ms: 0,
+                sync_order,
+            },
+        )
+        .expect("seed thread");
+    }
+
+    // t1 was deleted server-side after the index was built; t2 still exists.
+    let sink = RecordingSink::default();
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 0)
+        .with_thread(thread_with(
+            "t2",
+            vec![headered_msg("m2", "t2", "Two", "snippet two", "1700000002000")],
+        ))
+        .with_get_not_found("t1");
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run()
+            .await
+            .expect("a server-side deletion must not fail the run");
+    }
+    assert_eq!(
+        fake.get_call_log(),
+        vec!["t1".to_owned(), "t2".to_owned()],
+        "the deleted thread must be attempted, not fail the run"
+    );
+    let dates: HashMap<String, i64> = {
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT provider_thread_id, latest_date_ms FROM threads WHERE account_id = ?1",
+            )
+            .expect("prepare");
+        stmt.query_map(params![ACCOUNT_ID], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .expect("query threads")
+        .filter_map(Result::ok)
+        .collect()
+    };
+    assert_eq!(
+        dates.get("t1").copied(),
+        Some(0),
+        "the deleted thread stays date-less until a full resync prunes it"
+    );
+    assert_eq!(
+        dates.get("t2").copied(),
+        Some(1700000002000),
+        "the surviving thread must still be enriched"
+    );
+    let metadata_events: Vec<(u64, u64)> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.phase == InitialPhase::ThreadMetadata)
+        .map(|e| (e.fetched, e.total_estimate))
+        .collect();
+    assert_eq!(
+        metadata_events,
+        vec![(0, 2), (1, 2)],
+        "a skipped thread counts toward the estimate but not toward fetched"
+    );
+    let progress: String = db
+        .conn
+        .query_row(
+            "SELECT progress_json FROM sync_state WHERE account_id = ?1",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("progress row");
+    assert_eq!(
+        progress,
+        r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+        "the marker must be written even when threads were skipped"
+    );
+
+    // The phantom must not re-trigger the heal: a second run fetches nothing.
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("second run must succeed");
+    }
+    assert_eq!(
+        fake.get_call_log(),
+        vec!["t1".to_owned(), "t2".to_owned()],
+        "a server-side deletion must converge, not re-fetch on every start"
     );
 }
 

@@ -1219,9 +1219,10 @@ async fn synthetic_threads_across_two_batches_keep_unique_orders() {
     fake.queue_history(page(vec![record1], "h2"));
     assert!(matches!(tick(&fake, &mut db, NOW).await, PollOutcome::Applied { .. }));
 
-    // Batch 2 mixes a dated and an undated synthetic thread. HashMap order
-    // is arbitrary, but t9 already owns -1, so t10 must land on -2 either
-    // way and t9 must keep its order.
+    // Batch 2 mixes a dated synthetic thread, a message for the existing
+    // synthetic t9, and a second new synthetic t11. HashMap order is
+    // arbitrary, but t9 already owns -1, so t10 and t11 must land on -2
+    // and -3 in either order and t9 must keep its order.
     let mut record2 = history_record("h3");
     record2.messages_added.push(added(dated_msg(
         "m10",
@@ -1232,6 +1233,7 @@ async fn synthetic_threads_across_two_batches_keep_unique_orders() {
         "body ten",
     )));
     record2.messages_added.push(added(undated("m11", "t9")));
+    record2.messages_added.push(added(undated("m12", "t11")));
     fake.queue_history(page(vec![record2], "h3"));
     assert!(matches!(
         tick(&fake, &mut db, NOW + 60_000).await,
@@ -1262,9 +1264,20 @@ async fn synthetic_threads_across_two_batches_keep_unique_orders() {
         "the undated synthetic thread must keep its order across batches"
     );
     assert_eq!(
-        by_thread.get("t10").copied(),
-        Some((1700000003000, -2)),
-        "a dated synthetic thread must not collide with phase B's 0..n-1 numbering"
+        by_thread.get("t10").expect("t10 row").0,
+        1700000003000,
+        "a dated synthetic thread must keep its date"
+    );
+    assert_eq!(by_thread.get("t11").expect("t11 row").0, 0);
+    let mut new_synth_orders: Vec<i64> = ["t10", "t11"]
+        .iter()
+        .map(|id| by_thread.get(*id).expect("synthetic row").1)
+        .collect();
+    new_synth_orders.sort_unstable();
+    assert_eq!(
+        new_synth_orders,
+        vec![-3, -2],
+        "two new synthetics in one batch must get distinct negative orders that never collide with phase B's 0..n-1 numbering"
     );
 
     // The unique (date, order) keys must page without skipping rows.
@@ -1283,7 +1296,9 @@ async fn synthetic_threads_across_two_batches_keep_unique_orders() {
             sync_order: last.sync_order,
         });
     }
-    assert_eq!(seen, vec!["t10", "t1", "t9"], "date DESC, then order ASC");
+    // t11 holds the lower of the two new negative orders, so it pages ahead
+    // of t9 within the undated group.
+    assert_eq!(seen, vec!["t10", "t1", "t11", "t9"], "date DESC, then order ASC");
 }
 
 #[tokio::test]
