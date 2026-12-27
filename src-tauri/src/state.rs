@@ -247,7 +247,13 @@ impl SyncEngine {
                 poller.tick(now_ms).await
             };
             match outcome {
-                Ok(PollOutcome::Applied { .. } | PollOutcome::UpToDate) => {
+                Ok(PollOutcome::Applied { .. }) => {
+                    self.set_status(&account_id, AccountStatus::UpToDate).await;
+                    // New mail arrived without a status change; dedup would
+                    // swallow it, so emit unconditionally to refresh open lists.
+                    status.notify(&account_id, AccountStatus::UpToDate);
+                }
+                Ok(PollOutcome::UpToDate) => {
                     self.set_status(&account_id, AccountStatus::UpToDate).await;
                     status.transition(&account_id, AccountStatus::UpToDate);
                 }

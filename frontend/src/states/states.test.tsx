@@ -186,6 +186,10 @@ describe("UI states", () => {
     expect(screen.getByTestId("thread-row")).toBeTruthy();
     fireEvent.click(screen.getByTestId("offline-check-now"));
     expect(checkNow).toHaveBeenCalledWith("acc-1");
+    // check_now answers via IPC without a status event, so the click must
+    // refresh the open list on resolve.
+    await waitFor(() => expect(listThreads).toHaveBeenCalledTimes(2));
+    expect(listThreads).toHaveBeenLastCalledWith("acc-1", null);
   });
 
   it("account_error_shows_catalog_text_and_reconnect_action", async () => {
@@ -287,6 +291,32 @@ describe("UI states", () => {
     });
     await waitFor(() => expect(screen.getByTestId("thread-row")).toBeTruthy());
     expect(listThreads).toHaveBeenCalledTimes(2);
+    expect(listThreads).toHaveBeenLastCalledWith("acc-1", null);
+  });
+
+  it("refresh_follows_the_selection_after_an_account_switch", async () => {
+    const otherAccount = {
+      id: "acc-2",
+      provider: "gmail" as const,
+      email: "other@example.com",
+      display_name: "Other",
+      status: "connected" as const,
+    };
+    vi.mocked(listAccounts).mockResolvedValue([account, otherAccount]);
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("account-list").textContent).toContain(
+        "other@example.com",
+      ),
+    );
+    fireEvent.click(screen.getByTestId("account-select-acc-2"));
+    await waitFor(() => expect(listThreads).toHaveBeenCalledTimes(2));
+    expect(listThreads).toHaveBeenLastCalledWith("acc-2", null);
+    act(() => {
+      accountStatusHandler?.({ account_id: "acc-2", status: "up_to_date" });
+    });
+    await waitFor(() => expect(listThreads).toHaveBeenCalledTimes(3));
+    expect(listThreads).toHaveBeenLastCalledWith("acc-2", null);
   });
 
   it("sync_completion_for_another_account_does_not_refresh_open_list", async () => {

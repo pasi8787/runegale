@@ -114,7 +114,7 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     const unlistens: UnlistenFn[] = [];
-    const register = (promise: Promise<UnlistenFn>) => {
+    const register = (signal: string, promise: Promise<UnlistenFn>) => {
       promise
         .then((unlisten) => {
           if (cancelled) {
@@ -123,12 +123,14 @@ export function App() {
             unlistens.push(unlisten);
           }
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           // A failed subscription leaves this signal dark; listAccounts
-          // status recovery still applies.
+          // status recovery only runs at mount, so leave a trace.
+          console.warn(signal, err);
         });
     };
     register(
+      "account://status",
       onAccountStatus((payload) => {
         setAccounts((prev) =>
           prev.map((account) =>
@@ -164,6 +166,7 @@ export function App() {
       }),
     );
     register(
+      "sync://progress",
       onSyncProgress((payload) => {
         const accountId = syncingAccountRef.current;
         if (accountId === null) return;
@@ -233,7 +236,9 @@ export function App() {
     selectedAccount !== undefined && !isInErrorState(selectedAccount.status)
       ? selectedAccount.id
       : undefined;
-  activeAccountIdRef.current = activeAccountId;
+  useEffect(() => {
+    activeAccountIdRef.current = activeAccountId;
+  }, [activeAccountId]);
 
   const uiState = useMemo(
     () =>
@@ -252,8 +257,17 @@ export function App() {
 
   const handleCheckNow = useCallback(() => {
     if (activeAccountId === undefined) return;
+    const accountId = activeAccountId;
     // Best effort: the background poller owns retries and backoff.
-    checkNow(activeAccountId).catch(() => {});
+    // check_now answers via IPC without a status event, so refresh the
+    // open list here; skip when the selection moved in the meantime.
+    checkNow(accountId)
+      .then(() => {
+        if (activeAccountIdRef.current === accountId) {
+          refreshThreadsRef.current?.(accountId);
+        }
+      })
+      .catch(() => {});
   }, [activeAccountId]);
 
   const prefetch = useMemo(
@@ -287,7 +301,9 @@ export function App() {
         if (token === pageRequestRef.current) setThreadsLoading(false);
       });
   }, []);
-  refreshThreadsRef.current = fetchInitialPage;
+  useEffect(() => {
+    refreshThreadsRef.current = fetchInitialPage;
+  }, [fetchInitialPage]);
 
   useEffect(() => {
     if (activeAccountId === undefined) {

@@ -67,6 +67,29 @@ fn progress_sink_emits_phase_fetched_and_estimate() {
 }
 
 #[test]
+fn notify_re_emits_unchanged_status_without_breaking_dedup() {
+    let (emit, recorder) = fake_emitter();
+    let status = AccountStatusEvents::new(emit);
+
+    assert!(status.transition("acct-1", AccountStatus::UpToDate));
+    assert!(
+        status.notify("acct-1", AccountStatus::UpToDate),
+        "data-changed notifications bypass dedup"
+    );
+    assert!(
+        !status.transition("acct-1", AccountStatus::UpToDate),
+        "dedup memory stays accurate after notify"
+    );
+
+    let events = recorded(&recorder);
+    assert_eq!(events.len(), 2, "one transition plus one notify");
+    for (name, payload) in &events {
+        assert_eq!(name, "account://status");
+        assert_eq!(payload["status"], serde_json::json!("up_to_date"));
+    }
+}
+
+#[test]
 fn status_transitions_emit_events_in_order() {
     let (emit, recorder) = fake_emitter();
     let transitions = AccountStatusEvents::new(emit);
