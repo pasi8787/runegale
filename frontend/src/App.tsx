@@ -1,25 +1,46 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import { t } from "./i18n";
 import type {
   AccountDto,
-  AccountError,
+  AccountError as AccountErrorInfo,
   ThreadCursor,
   ThreadListItem,
 } from "./ipc/client";
 import {
   addGmailAccount,
   asAccountError,
+  checkNow,
   listAccounts,
   listThreads,
+  onAccountStatus,
+  onSyncProgress,
+  reconnectAccount,
 } from "./ipc/client";
 import { collectThreadIds, createThreadPrefetch } from "./prefetch";
 import { ThreadList } from "./panes/threadlist/ThreadList";
+import { AccountError as AccountErrorView } from "./states/AccountError";
+import { NoAccounts } from "./states/NoAccounts";
+import { OfflineBanner } from "./states/OfflineBanner";
+import { SyncProgress } from "./states/SyncProgress";
+import {
+  isInErrorState,
+  selectState,
+  type SyncProgressSummary,
+} from "./store/stateMachine";
+
+const appShellStyle: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  height: "100vh",
+};
 
 const gridStyle: CSSProperties = {
   display: "grid",
   gridTemplateColumns: "220px 320px 1fr",
-  height: "100vh",
+  flex: 1,
+  minHeight: 0,
 };
 
 const paneStyle: CSSProperties = {
@@ -30,7 +51,7 @@ const paneStyle: CSSProperties = {
 const THREAD_PAGE_END_THRESHOLD_PX = 200;
 
 interface ThreadsError {
-  error: AccountError;
+  error: AccountErrorInfo;
   loadMore: boolean;
 }
 
@@ -38,7 +59,8 @@ export function App() {
   const [accounts, setAccounts] = useState<AccountDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [connecting, setConnecting] = useState(false);
-  const [error, setError] = useState<AccountError | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [error, setError] = useState<AccountErrorInfo | null>(null);
   // Newly arrived bodies only need a re-render so rendered rows can pick
   // the cached content up; the revision is the signal itself.
   const [, setBodiesRevision] = useState(0);
@@ -49,12 +71,22 @@ export function App() {
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
     null,
   );
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(
+    null,
+  );
+  const [syncStatus, setSyncStatus] = useState<
+    Record<string, SyncProgressSummary | undefined>
+  >({});
+  const [online, setOnline] = useState(navigator.onLine);
   const loadingMoreRef = useRef(false);
   const threadListRef = useRef<HTMLDivElement>(null);
   // Bumped by every initial fetch and every account change; an in-flight
   // page whose token went stale belongs to a superseded request or account
   // and must not touch state.
   const pageRequestRef = useRef(0);
+  // `sync://progress` carries no account id, so progress is attributed to
+  // whichever account last reported the "syncing" status.
+  const syncingAccountRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -70,6 +102,65 @@ export function App() {
       });
     return () => {
       cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const unlistens: UnlistenFn[] = [];
+    const register = (promise: Promise<UnlistenFn>) => {
+      promise.then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          unlistens.push(unlisten);
+        }
+      });
+    };
+    register(
+      onAccountStatus((payload) => {
+        setAccounts((prev) =>
+          prev.map((account) =>
+            account.id === payload.account_id
+              ? { ...account, status: payload.status }
+              : account,
+          ),
+        );
+        if (payload.status === "syncing") {
+          syncingAccountRef.current = payload.account_id;
+          return;
+        }
+        if (syncingAccountRef.current !== payload.account_id) return;
+        syncingAccountRef.current = null;
+        setSyncStatus((prev) => {
+          if (!(payload.account_id in prev)) return prev;
+          const next = { ...prev };
+          delete next[payload.account_id];
+          return next;
+        });
+      }),
+    );
+    register(
+      onSyncProgress((payload) => {
+        const accountId = syncingAccountRef.current;
+        if (accountId === null) return;
+        setSyncStatus((prev) => ({ ...prev, [accountId]: payload }));
+      }),
+    );
+    return () => {
+      cancelled = true;
+      unlistens.forEach((unlisten) => unlisten());
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleOnline = () => setOnline(true);
+    const handleOffline = () => setOnline(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
     };
   }, []);
 
@@ -92,9 +183,54 @@ export function App() {
       });
   }, []);
 
-  const activeAccountId = accounts.find(
-    (account) => account.status !== "reauth_required",
-  )?.id;
+  const handleReconnect = useCallback((accountId: string) => {
+    setReconnecting(true);
+    reconnectAccount(accountId)
+      .then((account) => {
+        setAccounts((prev) =>
+          prev.map((existing) =>
+            existing.id === account.id ? account : existing,
+          ),
+        );
+      })
+      .catch((err: unknown) => {
+        setError(asAccountError(err));
+      })
+      .finally(() => {
+        setReconnecting(false);
+      });
+  }, []);
+
+  const selectedAccount =
+    accounts.find((account) => account.id === selectedAccountId) ??
+    accounts.find((account) => !isInErrorState(account.status)) ??
+    accounts[0];
+
+  const activeAccountId =
+    selectedAccount !== undefined && !isInErrorState(selectedAccount.status)
+      ? selectedAccount.id
+      : undefined;
+
+  const uiState = useMemo(
+    () =>
+      selectState({
+        accounts,
+        syncStatus,
+        online,
+        selection: {
+          accountId: selectedAccount?.id,
+          threadId: selectedThreadId,
+          threadCount: threads.length,
+        },
+      }),
+    [accounts, syncStatus, online, selectedAccount, selectedThreadId, threads.length],
+  );
+
+  const handleCheckNow = useCallback(() => {
+    if (activeAccountId === undefined) return;
+    // Best effort: the background poller owns retries and backoff.
+    checkNow(activeAccountId).catch(() => {});
+  }, [activeAccountId]);
 
   const prefetch = useMemo(
     () =>
@@ -190,66 +326,94 @@ export function App() {
     loadMoreThreads();
   }, [prefetch, loadMoreThreads]);
 
-  const showConnectButton = !loading && accounts.length === 0;
-
   return (
-    <div style={gridStyle}>
-      <aside data-testid="sidebar" style={paneStyle}>
-        {showConnectButton && (
-          <button
-            type="button"
-            data-testid="add-gmail-account"
-            disabled={connecting}
-            onClick={handleConnect}
-          >
-            {t(connecting ? "common.connecting" : "common.add_gmail_account")}
-          </button>
-        )}
-        <ul data-testid="account-list">
-          {accounts.map((account) => (
-            <li key={account.id}>
-              {account.email}
-              <span> ({account.status})</span>
-            </li>
-          ))}
-        </ul>
-        {error && (
-          <p data-testid="account-error" role="alert">
-            {error.code}: {error.message}
-          </p>
-        )}
-      </aside>
-      <section data-testid="thread-list" style={paneStyle}>
-        {threadsError && (
-          <p data-testid="thread-list-error" role="alert">
-            {threadsError.error.code}: {threadsError.error.message}{" "}
-            <button
-              type="button"
-              data-testid="thread-list-retry"
-              onClick={() => {
-                if (activeAccountId === undefined) return;
-                if (threadsError?.loadMore && nextCursor !== null) {
-                  requestMoreThreads();
-                  return;
-                }
-                fetchInitialPage(activeAccountId);
-              }}
-            >
-              {t("common.retry")}
-            </button>
-          </p>
-        )}
-        <ThreadList
-          items={threads}
-          loading={threadsLoading}
-          failed={threadsError !== null}
-          selectedThreadId={selectedThreadId}
-          onSelectThread={setSelectedThreadId}
-          onScroll={handleThreadScroll}
-          scrollRef={threadListRef}
+    <div style={appShellStyle}>
+      {!online && (
+        <OfflineBanner
+          onCheckNow={activeAccountId !== undefined ? handleCheckNow : undefined}
         />
-      </section>
-      <main data-testid="reading-pane" style={paneStyle} />
+      )}
+      <div style={gridStyle}>
+        <aside data-testid="sidebar" style={paneStyle}>
+          <ul data-testid="account-list">
+            {accounts.map((account) => (
+              <li key={account.id}>
+                <button
+                  type="button"
+                  data-testid={`account-select-${account.id}`}
+                  onClick={() => setSelectedAccountId(account.id)}
+                >
+                  {account.email}
+                  <span> ({t(`account_status.${account.status}`)})</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {error && (
+            <p data-testid="accounts-fetch-error" role="alert">
+              {error.code}: {error.message}
+            </p>
+          )}
+        </aside>
+        <section data-testid="thread-list" style={paneStyle}>
+          {threadsError && (
+            <p data-testid="thread-list-error" role="alert">
+              {threadsError.error.code}: {threadsError.error.message}{" "}
+              <button
+                type="button"
+                data-testid="thread-list-retry"
+                onClick={() => {
+                  if (activeAccountId === undefined) return;
+                  if (threadsError?.loadMore && nextCursor !== null) {
+                    requestMoreThreads();
+                    return;
+                  }
+                  fetchInitialPage(activeAccountId);
+                }}
+              >
+                {t("common.retry")}
+              </button>
+            </p>
+          )}
+          {loading ? (
+            <ThreadList
+              items={threads}
+              loading={threadsLoading}
+              failed={threadsError !== null}
+              selectedThreadId={selectedThreadId}
+              onSelectThread={setSelectedThreadId}
+              onScroll={handleThreadScroll}
+              scrollRef={threadListRef}
+            />
+          ) : uiState === "no_accounts" ? (
+            <NoAccounts connecting={connecting} onAddAccount={handleConnect} />
+          ) : uiState === "account_error" && selectedAccount !== undefined ? (
+            <AccountErrorView
+              accountEmail={selectedAccount.email}
+              errorCode={
+                selectedAccount.status === "reauth_required"
+                  ? "invalid_grant"
+                  : "sync_failed"
+              }
+              onReconnect={() => handleReconnect(selectedAccount.id)}
+              reconnecting={reconnecting}
+            />
+          ) : uiState === "sync_in_progress" && selectedAccount !== undefined ? (
+            <SyncProgress progress={syncStatus[selectedAccount.id]} />
+          ) : (
+            <ThreadList
+              items={threads}
+              loading={threadsLoading}
+              failed={threadsError !== null}
+              selectedThreadId={selectedThreadId}
+              onSelectThread={setSelectedThreadId}
+              onScroll={handleThreadScroll}
+              scrollRef={threadListRef}
+            />
+          )}
+        </section>
+        <main data-testid="reading-pane" style={paneStyle} />
+      </div>
     </div>
   );
 }

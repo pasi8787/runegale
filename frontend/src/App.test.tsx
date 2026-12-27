@@ -23,6 +23,10 @@ vi.mock("./ipc/client", () => ({
   addGmailAccount: vi.fn(),
   listThreads: vi.fn(),
   prefetchThreadBodies: vi.fn(),
+  reconnectAccount: vi.fn(),
+  checkNow: vi.fn(),
+  onSyncProgress: vi.fn(() => Promise.resolve(() => {})),
+  onAccountStatus: vi.fn(() => Promise.resolve(() => {})),
   asAccountError: (error: unknown) => {
     if (
       typeof error === "object" &&
@@ -41,6 +45,10 @@ import {
   listAccounts,
   listThreads,
   prefetchThreadBodies,
+  reconnectAccount,
+  checkNow,
+  onSyncProgress,
+  onAccountStatus,
 } from "./ipc/client";
 import { App } from "./App";
 
@@ -75,6 +83,12 @@ describe("App", () => {
     vi.mocked(addGmailAccount).mockReset();
     vi.mocked(listThreads).mockReset();
     vi.mocked(prefetchThreadBodies).mockReset();
+    vi.mocked(reconnectAccount).mockReset();
+    vi.mocked(checkNow).mockReset();
+    vi.mocked(onSyncProgress).mockClear();
+    vi.mocked(onAccountStatus).mockClear();
+    vi.mocked(onSyncProgress).mockResolvedValue(() => {});
+    vi.mocked(onAccountStatus).mockResolvedValue(() => {});
     vi.mocked(listAccounts).mockResolvedValue([]);
     vi.mocked(listThreads).mockResolvedValue({ items: [], next_cursor: null });
     vi.mocked(prefetchThreadBodies).mockResolvedValue({

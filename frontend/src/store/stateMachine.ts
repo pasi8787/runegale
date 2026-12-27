@@ -54,7 +54,7 @@ export interface StateMachineInput {
   selection: StateMachineSelection;
 }
 
-function isInErrorState(status: AccountStatus): boolean {
+export function isInErrorState(status: AccountStatus): boolean {
   return status === "reauth_required" || status === "error";
 }
 

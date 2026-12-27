@@ -42,6 +42,8 @@ const PLUMBING_TEXT_PATTERNS = [
   /^[a-z0-9]+(?:-[a-z0-9]+)+$/,
   /^[a-z0-9]+(?:_[a-z0-9]+)+$/,
   /[*\\/]/,
+  // Browser connectivity event names: machine-facing, never shown to users.
+  /^(online|offline)$/,
 ];
 
 const IDENTIFIER_SHAPE = /^[A-Za-z][A-Za-z0-9]*$/;

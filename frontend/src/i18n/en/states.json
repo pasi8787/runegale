@@ -1,4 +1,12 @@
 {
   "empty_location": "No messages in this location yet.",
-  "loading": "Loading…"
+  "loading": "Loading…",
+  "first_run_intro": "Welcome to Runegale. Add your first Gmail account to start reading mail.",
+  "sync_in_progress": "Syncing mail…",
+  "sync_progress_detail": "{phase}: {fetched} of {total_estimate} messages",
+  "phase_profile_labels": "Loading profiles and labels",
+  "phase_thread_index": "Indexing messages",
+  "offline_banner": "You're offline. Cached mail is still available.",
+  "check_now": "Check now",
+  "reconnect_account": "Reconnect"
 }
