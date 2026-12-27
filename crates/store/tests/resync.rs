@@ -51,6 +51,7 @@ fn seed_full_account(conn: &mut Connection, account_id: &str, history_id: &str) 
             subject: "Subject".to_string(),
             snippet: "Snippet".to_string(),
             latest_date_ms: 2_000,
+            sync_order: 0,
         },
     )
     .expect("seed thread");

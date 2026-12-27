@@ -50,6 +50,7 @@ fn seed_thread(conn: &Connection, account_id: &str, id: &str, latest_date_ms: i6
             subject: format!("Subject {id}"),
             snippet: format!("Snippet {id}"),
             latest_date_ms,
+            sync_order: 0,
         },
     )
     .expect("seed thread");
@@ -201,7 +202,7 @@ fn thread_list_pagination_cursor_returns_next_page() {
         let last = page.last().expect("non-empty page");
         cursor = Some(PageCursor {
             latest_date_ms: last.latest_date_ms,
-            thread_id: last.id.clone(),
+            sync_order: last.sync_order,
         });
         collected.extend(page.into_iter().map(|t| t.id));
     }
@@ -259,7 +260,7 @@ fn threads_list_query_returns_paginated_page_in_desc_order() {
     let last_of_first = first.last().expect("non-empty page");
     let cursor = PageCursor {
         latest_date_ms: last_of_first.latest_date_ms,
-        thread_id: last_of_first.id.clone(),
+        sync_order: last_of_first.sync_order,
     };
     let second = ThreadRepo::list_items(&conn, "acc-1", None, 2, Some(&cursor))
         .expect("second page");
@@ -273,7 +274,7 @@ fn threads_list_query_returns_paginated_page_in_desc_order() {
         2,
         Some(&PageCursor {
             latest_date_ms: second.last().expect("non-empty page").latest_date_ms,
-            thread_id: second.last().expect("non-empty page").id.clone(),
+            sync_order: second.last().expect("non-empty page").sync_order,
         }),
     )
     .expect("third page");
@@ -287,11 +288,102 @@ fn threads_list_query_returns_paginated_page_in_desc_order() {
         2,
         Some(&PageCursor {
             latest_date_ms: 1_000,
-            thread_id: "thr-1".to_string(),
+            sync_order: 0,
         }),
     )
     .expect("past-the-end page");
     assert!(empty.is_empty());
+}
+
+#[test]
+fn threads_list_orders_same_date_ties_by_sync_order() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    // ADR 0010: threads whose dates have not arrived yet keep their list
+    // position via sync_order; ties must not collapse into an arbitrary order.
+    for (id, sync_order) in [("thr-a", 0i64), ("thr-b", 1), ("thr-c", 2)] {
+        ThreadRepo::upsert(
+            &conn,
+            &ThreadRecord {
+                id: id.to_string(),
+                account_id: "acc-1".to_string(),
+                provider_thread_id: format!("prov-{id}"),
+                subject: String::new(),
+                snippet: String::new(),
+                latest_date_ms: 0,
+                sync_order,
+            },
+        )
+        .expect("seed thread");
+    }
+
+    let page = ThreadRepo::list_items(&conn, "acc-1", None, 2, None).expect("first page");
+    let ids: Vec<&str> = page.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["thr-a", "thr-b"]);
+
+    let cursor = PageCursor {
+        latest_date_ms: page.last().expect("non-empty page").latest_date_ms,
+        sync_order: page.last().expect("non-empty page").sync_order,
+    };
+    let rest =
+        ThreadRepo::list_items(&conn, "acc-1", None, 2, Some(&cursor)).expect("second page");
+    let ids: Vec<&str> = rest.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["thr-c"], "the cursor must resume after the tie-break key, not repeat it");
+}
+
+#[test]
+fn upsert_metadata_never_downgrades_a_cached_body() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    seed_thread(&conn, "acc-1", "thr-1", 1_000);
+    let raw = b"raw mime".to_vec();
+    MessageRepo::upsert(
+        &conn,
+        &MessageRecord {
+            account_id: "acc-1".to_string(),
+            thread_id: "thr-1".to_string(),
+            provider_message_id: "gmsg-1".to_string(),
+            subject: "Old subject".to_string(),
+            senders: vec!["old@example.com".to_string()],
+            date_ms: 1_000,
+            snippet: "old snippet".to_string(),
+            raw: Some(raw.clone()),
+            raw_state: RawState::Stored,
+            parse_status: ParseStatus::Parsed,
+        },
+    )
+    .expect("seed stored message");
+
+    // A metadata refresh (initial phase C, incremental poll) updates display
+    // fields without touching the cached body (ADR 0010).
+    MessageRepo::upsert_metadata(
+        &conn,
+        &MessageRecord {
+            account_id: "acc-1".to_string(),
+            thread_id: "thr-1".to_string(),
+            provider_message_id: "gmsg-1".to_string(),
+            subject: "New subject".to_string(),
+            senders: vec!["new@example.com".to_string()],
+            date_ms: 2_000,
+            snippet: "new snippet".to_string(),
+            raw: None,
+            raw_state: RawState::Absent,
+            parse_status: ParseStatus::Pending,
+        },
+    )
+    .expect("metadata upsert");
+
+    let (subject, raw_state, stored_raw): (String, String, Option<Vec<u8>>) = conn
+        .query_row(
+            "SELECT subject, raw_state, raw FROM messages
+             WHERE account_id = 'acc-1' AND provider_message_id = 'gmsg-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("message row");
+    assert_eq!(subject, "New subject");
+    assert_eq!(raw_state, RawState::Stored.as_str());
+    assert_eq!(stored_raw, Some(raw), "the cached body must survive a metadata refresh");
 }
 
 #[test]
@@ -315,7 +407,7 @@ fn threads_list_probe_fetch_reveals_whether_another_page_follows() {
     let last_of_page = &first_probe[usize::try_from(page_limit).expect("page limit >= 1") - 1];
     let cursor = PageCursor {
         latest_date_ms: last_of_page.latest_date_ms,
-        thread_id: last_of_page.id.clone(),
+        sync_order: last_of_page.sync_order,
     };
     let second_probe =
         ThreadRepo::list_items(&conn, "acc-1", None, probe_limit, Some(&cursor)).expect("second probe");

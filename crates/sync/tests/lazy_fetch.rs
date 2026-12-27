@@ -238,6 +238,7 @@ fn seed_thread(conn: &Connection) {
             subject: "Thread".to_owned(),
             snippet: "snippet".to_owned(),
             latest_date_ms: 1_700_000_000_000,
+            sync_order: 0,
         },
     )
     .expect("seed thread");

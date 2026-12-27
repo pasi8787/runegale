@@ -93,6 +93,7 @@ const threadItem = {
   senders: ["sender@example.com"],
   latest_date_ms: 1_700_000_000_000,
   unread_count: 1,
+  sync_order: 0,
 };
 
 let accountStatusHandler: ((payload: AccountStatusEvent) => void) | undefined;

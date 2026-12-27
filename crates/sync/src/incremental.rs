@@ -444,6 +444,16 @@ fn refresh_thread(
     // message older than the thread's newest one.
     if let Some(current_latest) = current_latest {
         record.latest_date_ms = record.latest_date_ms.max(current_latest);
+    } else if record.latest_date_ms == 0 {
+        // An undated synthetic record must not reuse sync_order 0: phase B
+        // numbers indexed threads from 0, and a (date, order) collision would
+        // make the list cursor skip rows. Negative unique orders keep them
+        // deterministic and above the fallback numbering.
+        record.sync_order = conn.query_row(
+            "SELECT COALESCE(MIN(sync_order), 0) - 1 FROM threads WHERE account_id = ?1",
+            params![account_id],
+            |row| row.get(0),
+        )?;
     }
     ThreadRepo::upsert(conn, &record)?;
     Ok(())

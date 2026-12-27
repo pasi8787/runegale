@@ -854,6 +854,7 @@ mod tests {
                     subject: "Subject".to_owned(),
                     snippet: String::new(),
                     latest_date_ms: 0,
+                    sync_order: 0,
                 },
             )
             .expect("seed thread");
@@ -968,6 +969,7 @@ mod tests {
                         subject: format!("Subject {index}"),
                         snippet: String::new(),
                         latest_date_ms: i64::try_from(index).expect("index fits") * 1_000,
+                        sync_order: 0,
                     },
                 )
                 .expect("seed thread");

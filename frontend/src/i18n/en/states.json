@@ -6,6 +6,7 @@
   "sync_progress_detail": "{phase}: {fetched} of {total_estimate} messages",
   "phase_profile_labels": "Loading profiles and labels",
   "phase_thread_index": "Indexing messages",
+  "phase_thread_metadata": "Fetching thread details",
   "offline_banner": "You're offline. Cached mail is still available.",
   "check_now": "Check now",
   "reconnect_account": "Reconnect"

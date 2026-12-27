@@ -157,7 +157,7 @@ impl From<StoreError> for ThreadsListError {
 #[derive(serde::Deserialize, serde::Serialize)]
 pub struct ThreadsListCursorArg {
     pub latest_date_ms: i64,
-    pub thread_id: String,
+    pub sync_order: i64,
 }
 
 #[derive(Serialize)]
@@ -213,7 +213,7 @@ pub fn threads_list(
     );
     let page_cursor = cursor.map(|cursor| PageCursor {
         latest_date_ms: cursor.latest_date_ms,
-        thread_id: cursor.thread_id,
+        sync_order: cursor.sync_order,
     });
     // Probe one row past the page: an extra row proves another page follows,
     // so a full or short final page stops advertising a cursor that would
@@ -230,7 +230,7 @@ pub fn threads_list(
     let next_cursor = if has_more {
         items.last().map(|item| ThreadsListCursorArg {
             latest_date_ms: item.latest_date_ms,
-            thread_id: item.id.clone(),
+            sync_order: item.sync_order,
         })
     } else {
         None

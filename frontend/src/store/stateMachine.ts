@@ -28,7 +28,7 @@ export interface AccountSummary {
 // Mirrors `SyncProgressPayload` (crates/sync/src/progress.rs) field for
 // field so #66 can feed `sync://progress` events in without an adapter.
 export interface SyncProgressSummary {
-  phase: "profile_labels" | "thread_index";
+  phase: "profile_labels" | "thread_index" | "thread_metadata";
   fetched: number;
   total_estimate: number;
 }

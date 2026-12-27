@@ -12,6 +12,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0003_threads_bodies_empty",
         include_str!("../migrations/0003_threads_bodies_empty.sql"),
     ),
+    (
+        "0004_thread_sync_order",
+        include_str!("../migrations/0004_thread_sync_order.sql"),
+    ),
 ];
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {

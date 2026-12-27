@@ -27,7 +27,7 @@ export const SYNC_PROGRESS_EVENT = "sync://progress";
 export const ACCOUNT_STATUS_EVENT = "account://status";
 
 export interface SyncProgressEvent {
-  phase: "profile_labels" | "thread_index";
+  phase: "profile_labels" | "thread_index" | "thread_metadata";
   fetched: number;
   total_estimate: number;
 }
@@ -97,11 +97,12 @@ export interface ThreadListItem {
   senders: string[];
   latest_date_ms: number;
   unread_count: number;
+  sync_order: number;
 }
 
 export interface ThreadCursor {
   latest_date_ms: number;
-  thread_id: string;
+  sync_order: number;
 }
 
 export interface ThreadListPage {

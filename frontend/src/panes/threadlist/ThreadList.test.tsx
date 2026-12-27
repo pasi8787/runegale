@@ -32,6 +32,7 @@ function makeItem(
     senders: [`sender-${overrides.id}@example.com`],
     latest_date_ms: 1_700_000_000_000,
     unread_count: 0,
+    sync_order: 0,
     ...overrides,
   };
 }

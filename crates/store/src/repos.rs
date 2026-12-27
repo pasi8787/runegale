@@ -120,8 +120,8 @@ pub struct ThreadRepo;
 impl ThreadRepo {
     pub fn upsert(conn: &Connection, thread: &ThreadRecord) -> Result<(), StoreError> {
         conn.execute(
-            "INSERT INTO threads (id, account_id, provider_thread_id, subject, snippet, latest_date_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO threads (id, account_id, provider_thread_id, subject, snippet, latest_date_ms, sync_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_id, provider_thread_id) DO UPDATE SET
                subject = excluded.subject,
                snippet = excluded.snippet,
@@ -133,6 +133,7 @@ impl ThreadRepo {
                 thread.subject,
                 thread.snippet,
                 thread.latest_date_ms,
+                thread.sync_order,
             ],
         )?;
         Ok(())
@@ -145,13 +146,13 @@ impl ThreadRepo {
         cursor: Option<&PageCursor>,
     ) -> Result<Vec<ThreadSummary>, StoreError> {
         let mut stmt = conn.prepare(
-            "SELECT id, provider_thread_id, subject, snippet, latest_date_ms, unread_count
+            "SELECT id, provider_thread_id, subject, snippet, latest_date_ms, unread_count, sync_order
              FROM threads
              WHERE account_id = ?1
                AND (?3 IS NULL
                     OR latest_date_ms < ?3
-                    OR (latest_date_ms = ?3 AND id > ?4))
-             ORDER BY latest_date_ms DESC, id ASC
+                    OR (latest_date_ms = ?3 AND sync_order > ?4))
+             ORDER BY latest_date_ms DESC, sync_order ASC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(
@@ -159,7 +160,7 @@ impl ThreadRepo {
                 account_id,
                 limit,
                 cursor.map(|c| c.latest_date_ms),
-                cursor.map(|c| c.thread_id.as_str()),
+                cursor.map(|c| c.sync_order),
             ],
             |row| {
                 Ok(ThreadSummary {
@@ -169,6 +170,7 @@ impl ThreadRepo {
                     snippet: row.get(3)?,
                     latest_date_ms: row.get(4)?,
                     unread_count: row.get(5)?,
+                    sync_order: row.get(6)?,
                 })
             },
         )?;
@@ -187,7 +189,7 @@ impl ThreadRepo {
                     (SELECT m.senders FROM messages m
                       WHERE m.thread_id = t.id
                       ORDER BY m.date_ms DESC, m.id ASC LIMIT 1),
-                    t.latest_date_ms, t.unread_count
+                    t.latest_date_ms, t.unread_count, t.sync_order
              FROM threads t
              WHERE t.account_id = ?1
                AND (?5 IS NULL OR EXISTS (
@@ -198,8 +200,8 @@ impl ThreadRepo {
                    WHERE lm.thread_id = t.id AND l.provider_label_id = ?5))
                AND (?3 IS NULL
                     OR t.latest_date_ms < ?3
-                    OR (t.latest_date_ms = ?3 AND t.id > ?4))
-             ORDER BY t.latest_date_ms DESC, t.id ASC
+                    OR (t.latest_date_ms = ?3 AND t.sync_order > ?4))
+             ORDER BY t.latest_date_ms DESC, t.sync_order ASC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(
@@ -207,7 +209,7 @@ impl ThreadRepo {
                 account_id,
                 limit,
                 cursor.map(|c| c.latest_date_ms),
-                cursor.map(|c| c.thread_id.as_str()),
+                cursor.map(|c| c.sync_order),
                 location,
             ],
             |row| {
@@ -219,12 +221,13 @@ impl ThreadRepo {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, i64>(5)?,
                     row.get::<_, u32>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             },
         )?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, provider_thread_id, subject, snippet, senders_raw, latest_date_ms, unread_count) = row?;
+            let (id, provider_thread_id, subject, snippet, senders_raw, latest_date_ms, unread_count, sync_order) = row?;
             let senders = match senders_raw {
                 Some(raw) => serde_json::from_str(&raw)?,
                 None => Vec::new(),
@@ -237,6 +240,7 @@ impl ThreadRepo {
                 senders,
                 latest_date_ms,
                 unread_count,
+                sync_order,
             });
         }
         Ok(out)
@@ -249,7 +253,7 @@ impl ThreadRepo {
     ) -> Result<Option<ThreadSummary>, StoreError> {
         let summary = conn
             .query_row(
-                "SELECT id, provider_thread_id, subject, snippet, latest_date_ms, unread_count
+                "SELECT id, provider_thread_id, subject, snippet, latest_date_ms, unread_count, sync_order
                  FROM threads
                  WHERE account_id = ?1 AND provider_thread_id = ?2",
                 params![account_id, provider_thread_id],
@@ -261,6 +265,7 @@ impl ThreadRepo {
                         snippet: row.get(3)?,
                         latest_date_ms: row.get(4)?,
                         unread_count: row.get(5)?,
+                        sync_order: row.get(6)?,
                     })
                 },
             )
@@ -298,6 +303,42 @@ impl MessageRepo {
                 message.raw,
                 message.raw_state.as_str(),
                 message.parse_status.as_str(),
+            ],
+        )?;
+        let id = conn.query_row(
+            "SELECT id FROM messages WHERE account_id = ?1 AND provider_message_id = ?2",
+            params![message.account_id, message.provider_message_id],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    /// ADR 0010: metadata-only refresh for threads discovered by initial sync.
+    /// The conflict path never touches `raw`/`raw_state`/`parse_status`, so a
+    /// body cached on open is never downgraded by a later metadata upsert.
+    pub fn upsert_metadata(
+        conn: &Connection,
+        message: &MessageRecord,
+    ) -> Result<i64, StoreError> {
+        let senders = serde_json::to_string(&message.senders)?;
+        conn.execute(
+            "INSERT INTO messages (account_id, thread_id, provider_message_id, subject, senders,
+                                   date_ms, snippet, raw, raw_state, parse_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'absent', 'pending')
+             ON CONFLICT(account_id, provider_message_id) DO UPDATE SET
+               thread_id = excluded.thread_id,
+               subject = excluded.subject,
+               senders = excluded.senders,
+               date_ms = excluded.date_ms,
+               snippet = excluded.snippet",
+            params![
+                message.account_id,
+                message.thread_id,
+                message.provider_message_id,
+                message.subject,
+                senders,
+                message.date_ms,
+                message.snippet,
             ],
         )?;
         let id = conn.query_row(

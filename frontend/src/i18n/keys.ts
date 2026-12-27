@@ -29,6 +29,7 @@ export type I18nKey =
   | "states.offline_banner"
   | "states.phase_profile_labels"
   | "states.phase_thread_index"
+  | "states.phase_thread_metadata"
   | "states.reconnect_account"
   | "states.sync_in_progress"
   | "states.sync_progress_detail";
@@ -62,6 +63,7 @@ export const I18N_KEYS: readonly I18nKey[] = [
   "states.offline_banner",
   "states.phase_profile_labels",
   "states.phase_thread_index",
+  "states.phase_thread_metadata",
   "states.reconnect_account",
   "states.sync_in_progress",
   "states.sync_progress_detail",
