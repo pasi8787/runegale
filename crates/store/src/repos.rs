@@ -3,7 +3,7 @@ use runegale_domain::{Account, AccountStatus, Provider};
 
 use crate::models::{
     LabelRecord, MessageRecord, MessageSummary, PageCursor, PartRecord, StoreError, SyncState,
-    ThreadRecord, ThreadSummary,
+    ThreadListItem, ThreadRecord, ThreadSummary,
 };
 
 const UNREAD_LABEL_ID: &str = "UNREAD";
@@ -173,6 +173,73 @@ impl ThreadRepo {
             },
         )?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn list_items(
+        conn: &Connection,
+        account_id: &str,
+        location: Option<&str>,
+        limit: i64,
+        cursor: Option<&PageCursor>,
+    ) -> Result<Vec<ThreadListItem>, StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.provider_thread_id, t.subject, t.snippet,
+                    (SELECT m.senders FROM messages m
+                      WHERE m.thread_id = t.id
+                      ORDER BY m.date_ms DESC, m.id ASC LIMIT 1),
+                    t.latest_date_ms, t.unread_count
+             FROM threads t
+             WHERE t.account_id = ?1
+               AND (?5 IS NULL OR EXISTS (
+                   SELECT 1
+                   FROM messages lm
+                   JOIN message_labels ml ON ml.message_id = lm.id
+                   JOIN labels l ON l.id = ml.label_id
+                   WHERE lm.thread_id = t.id AND l.provider_label_id = ?5))
+               AND (?3 IS NULL
+                    OR t.latest_date_ms < ?3
+                    OR (t.latest_date_ms = ?3 AND t.id > ?4))
+             ORDER BY t.latest_date_ms DESC, t.id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                account_id,
+                limit,
+                cursor.map(|c| c.latest_date_ms),
+                cursor.map(|c| c.thread_id.as_str()),
+                location,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, u32>(6)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, provider_thread_id, subject, snippet, senders_raw, latest_date_ms, unread_count) = row?;
+            let senders = match senders_raw {
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => Vec::new(),
+            };
+            out.push(ThreadListItem {
+                id,
+                provider_thread_id,
+                subject,
+                snippet,
+                senders,
+                latest_date_ms,
+                unread_count,
+            });
+        }
+        Ok(out)
     }
 
     pub fn get(

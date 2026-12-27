@@ -55,11 +55,11 @@ describe("ipc client", () => {
 
   it("asAccountError_falls_back_for_unknown_shapes", () => {
     expect(asAccountError("boom")).toEqual({
-      code: "unknown",
+      code: "unknown_error",
       message: "boom",
     });
     expect(asAccountError({ code: 42, message: "nope" })).toEqual({
-      code: "unknown",
+      code: "unknown_error",
       message: "[object Object]",
     });
   });

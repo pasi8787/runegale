@@ -121,6 +121,17 @@ pub struct ThreadSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadListItem {
+    pub id: String,
+    pub provider_thread_id: String,
+    pub subject: String,
+    pub snippet: String,
+    pub senders: Vec<String>,
+    pub latest_date_ms: i64,
+    pub unread_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageCursor {
     pub latest_date_ms: i64,
     pub thread_id: String,

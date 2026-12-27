@@ -52,6 +52,40 @@ export function prefetchThreadBodies(
   return invoke("thread_prefetch", { accountId, providerThreadIds });
 }
 
+export interface ThreadListItem {
+  id: string;
+  provider_thread_id: string;
+  subject: string;
+  snippet: string;
+  senders: string[];
+  latest_date_ms: number;
+  unread_count: number;
+}
+
+export interface ThreadCursor {
+  latest_date_ms: number;
+  thread_id: string;
+}
+
+export interface ThreadListPage {
+  items: ThreadListItem[];
+  next_cursor: ThreadCursor | null;
+}
+
+export function listThreads(
+  accountId: string,
+  location: string | null,
+  cursor?: ThreadCursor | null,
+  limit?: number,
+): Promise<ThreadListPage> {
+  return invoke<ThreadListPage>("threads_list", {
+    accountId,
+    location,
+    cursor,
+    limit,
+  });
+}
+
 export function asAccountError(error: unknown): AccountError {
   if (
     typeof error === "object" &&
@@ -64,5 +98,5 @@ export function asAccountError(error: unknown): AccountError {
       return { code, message };
     }
   }
-  return { code: "unknown", message: String(error) };
+  return { code: "unknown_error", message: String(error) };
 }

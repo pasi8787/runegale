@@ -1,0 +1,7 @@
+{
+  "invalid_grant": "Sign-in for {account} expired or was revoked. Reconnect the account to keep syncing.",
+  "network": "Can't reach the provider ({detail}). Check your connection and try again.",
+  "quota": "Provider quota exceeded ({detail}). Try again later.",
+  "not_found": "{detail} was not found.",
+  "parse_failed": "Couldn't read the provider response ({detail})."
+}
