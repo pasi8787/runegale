@@ -109,13 +109,18 @@ export function App() {
     let cancelled = false;
     const unlistens: UnlistenFn[] = [];
     const register = (promise: Promise<UnlistenFn>) => {
-      promise.then((unlisten) => {
-        if (cancelled) {
-          unlisten();
-        } else {
-          unlistens.push(unlisten);
-        }
-      });
+      promise
+        .then((unlisten) => {
+          if (cancelled) {
+            unlisten();
+          } else {
+            unlistens.push(unlisten);
+          }
+        })
+        .catch(() => {
+          // A failed subscription leaves this signal dark; listAccounts
+          // status recovery still applies.
+        });
     };
     register(
       onAccountStatus((payload) => {
@@ -130,8 +135,12 @@ export function App() {
           syncingAccountRef.current = payload.account_id;
           return;
         }
-        if (syncingAccountRef.current !== payload.account_id) return;
-        syncingAccountRef.current = null;
+        // Concurrent syncs mean the ref may track another account; the map
+        // entry must still be cleared unconditionally or sync_in_progress
+        // can stick forever.
+        if (syncingAccountRef.current === payload.account_id) {
+          syncingAccountRef.current = null;
+        }
         setSyncStatus((prev) => {
           if (!(payload.account_id in prev)) return prev;
           const next = { ...prev };
@@ -341,6 +350,9 @@ export function App() {
                 <button
                   type="button"
                   data-testid={`account-select-${account.id}`}
+                  aria-current={
+                    selectedAccount?.id === account.id ? "true" : undefined
+                  }
                   onClick={() => setSelectedAccountId(account.id)}
                 >
                   {account.email}

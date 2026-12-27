@@ -57,6 +57,7 @@ vi.mock("../ipc/client", () => ({
 
 import {
   addGmailAccount,
+  checkNow,
   listAccounts,
   listThreads,
   onAccountStatus,
@@ -107,6 +108,7 @@ describe("UI states", () => {
     vi.mocked(reconnectAccount).mockReset();
     vi.mocked(onSyncProgress).mockReset();
     vi.mocked(onAccountStatus).mockReset();
+    vi.mocked(checkNow).mockResolvedValue({ account_id: "", outcome: "ok" });
     accountStatusHandler = undefined;
     syncProgressHandler = undefined;
     vi.mocked(listAccounts).mockResolvedValue([]);
@@ -182,6 +184,8 @@ describe("UI states", () => {
       expect(screen.getByTestId("offline-banner")).toBeTruthy(),
     );
     expect(screen.getByTestId("thread-row")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("offline-check-now"));
+    expect(checkNow).toHaveBeenCalledWith("acc-1");
   });
 
   it("account_error_shows_catalog_text_and_reconnect_action", async () => {
@@ -218,6 +222,63 @@ describe("UI states", () => {
     expect(screen.getByTestId("account-list").textContent).toContain(
       "reader@example.com",
     );
+  });
+
+  it("sync_view_clears_when_concurrent_syncs_finish_in_any_order", async () => {
+    const otherAccount = {
+      id: "acc-2",
+      provider: "gmail" as const,
+      email: "other@example.com",
+      display_name: "Other",
+      status: "connected" as const,
+    };
+    vi.mocked(listAccounts).mockResolvedValue([account, otherAccount]);
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("account-list").textContent).toContain(
+        "other@example.com",
+      ),
+    );
+    act(() => {
+      accountStatusHandler?.({ account_id: "acc-1", status: "syncing" });
+    });
+    act(() => {
+      syncProgressHandler?.({
+        phase: "thread_index",
+        fetched: 5,
+        total_estimate: 10,
+      });
+    });
+    act(() => {
+      accountStatusHandler?.({ account_id: "acc-2", status: "syncing" });
+    });
+    // acc-1 finishes while the ref tracks acc-2: its map entry must still
+    // clear, otherwise sync_in_progress sticks on a stale entry.
+    act(() => {
+      accountStatusHandler?.({ account_id: "acc-1", status: "up_to_date" });
+    });
+    act(() => {
+      accountStatusHandler?.({ account_id: "acc-2", status: "up_to_date" });
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("sync-progress")).toBeNull(),
+    );
+    const listText = screen.getByTestId("account-list").textContent ?? "";
+    expect(listText).toContain("(Up to date)");
+    expect(listText).not.toContain("(Syncing…)");
+  });
+
+  it("sidebar_shows_localized_status_text_not_raw_enum", async () => {
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("account-list").textContent).toContain(
+        "(Connected)",
+      ),
+    );
+    expect(
+      screen.getByTestId("account-list").textContent,
+    ).not.toContain("(connected)");
   });
 
   it("missing_error_code_falls_back_to_english_not_blank", () => {

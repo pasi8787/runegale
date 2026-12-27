@@ -85,6 +85,7 @@ describe("App", () => {
     vi.mocked(prefetchThreadBodies).mockReset();
     vi.mocked(reconnectAccount).mockReset();
     vi.mocked(checkNow).mockReset();
+    vi.mocked(checkNow).mockResolvedValue({ account_id: "", outcome: "ok" });
     vi.mocked(onSyncProgress).mockClear();
     vi.mocked(onAccountStatus).mockClear();
     vi.mocked(onSyncProgress).mockResolvedValue(() => {});

@@ -28,6 +28,10 @@ const NON_COPY_ATTRIBUTES = new Set([
   "name",
   "type",
   "role",
+  // aria-current/aria-live values are spec-defined protocol tokens
+  // ("page", "true", "polite"…), never rendered copy.
+  "aria-current",
+  "aria-live",
   "lang",
   "dir",
   "htmlFor",

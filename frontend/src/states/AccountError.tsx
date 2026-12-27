@@ -17,7 +17,7 @@ export function AccountError({
 }: AccountErrorProps) {
   return (
     <div data-testid="account-error">
-      <p data-testid="account-error-text">
+      <p data-testid="account-error-text" role="alert">
         {t(`errors.${errorCode}`, { account: accountEmail, detail: errorMessage ?? "" })}
       </p>
       <button

@@ -7,7 +7,7 @@ interface SyncProgressProps {
 
 export function SyncProgress({ progress }: SyncProgressProps) {
   return (
-    <div data-testid="sync-progress">
+    <div data-testid="sync-progress" aria-live="polite">
       <p>{t("states.sync_in_progress")}</p>
       {progress !== undefined && (
         <p data-testid="sync-progress-detail">
