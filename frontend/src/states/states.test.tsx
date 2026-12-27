@@ -268,6 +268,48 @@ describe("UI states", () => {
     expect(listText).not.toContain("(Syncing…)");
   });
 
+  it("thread_list_refreshes_when_sync_completes_for_open_account", async () => {
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads)
+      .mockResolvedValueOnce({ items: [], next_cursor: null })
+      .mockResolvedValue({ items: [threadItem], next_cursor: null });
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("account-list").textContent).toContain(
+        "reader@example.com",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("empty-location")).toBeTruthy(),
+    );
+    act(() => {
+      accountStatusHandler?.({ account_id: "acc-1", status: "up_to_date" });
+    });
+    await waitFor(() => expect(screen.getByTestId("thread-row")).toBeTruthy());
+    expect(listThreads).toHaveBeenCalledTimes(2);
+  });
+
+  it("sync_completion_for_another_account_does_not_refresh_open_list", async () => {
+    const otherAccount = {
+      id: "acc-2",
+      provider: "gmail" as const,
+      email: "other@example.com",
+      display_name: "Other",
+      status: "connected" as const,
+    };
+    vi.mocked(listAccounts).mockResolvedValue([account, otherAccount]);
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("account-list").textContent).toContain(
+        "other@example.com",
+      ),
+    );
+    act(() => {
+      accountStatusHandler?.({ account_id: "acc-2", status: "up_to_date" });
+    });
+    expect(listThreads).toHaveBeenCalledTimes(1);
+  });
+
   it("sidebar_shows_localized_status_text_not_raw_enum", async () => {
     vi.mocked(listAccounts).mockResolvedValue([account]);
     render(<App />);

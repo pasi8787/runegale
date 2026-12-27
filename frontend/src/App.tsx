@@ -87,6 +87,12 @@ export function App() {
   // `sync://progress` carries no account id, so progress is attributed to
   // whichever account last reported the "syncing" status.
   const syncingAccountRef = useRef<string | null>(null);
+  // Event handlers are registered once, so they read the open account and
+  // the fetch callback through refs instead of stale closures.
+  const activeAccountIdRef = useRef<string | undefined>(undefined);
+  const refreshThreadsRef = useRef<((accountId: string) => void) | null>(
+    null,
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -147,6 +153,14 @@ export function App() {
           delete next[payload.account_id];
           return next;
         });
+        // Sync completion can deliver new threads; refresh the open list so
+        // the view is not stuck on a stale "no messages" page.
+        if (
+          payload.status === "up_to_date" &&
+          payload.account_id === activeAccountIdRef.current
+        ) {
+          refreshThreadsRef.current?.(payload.account_id);
+        }
       }),
     );
     register(
@@ -219,6 +233,7 @@ export function App() {
     selectedAccount !== undefined && !isInErrorState(selectedAccount.status)
       ? selectedAccount.id
       : undefined;
+  activeAccountIdRef.current = activeAccountId;
 
   const uiState = useMemo(
     () =>
@@ -272,6 +287,7 @@ export function App() {
         if (token === pageRequestRef.current) setThreadsLoading(false);
       });
   }, []);
+  refreshThreadsRef.current = fetchInitialPage;
 
   useEffect(() => {
     if (activeAccountId === undefined) {
