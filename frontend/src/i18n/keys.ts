@@ -6,6 +6,7 @@ export type I18nKey =
   | "common.retry"
   | "common.sidebar"
   | "common.thread_row_sender"
+  | "common.thread_row_sender_placeholder"
   | "common.thread_row_snippet"
   | "common.thread_row_subject"
   | "common.thread_row_time"
@@ -24,6 +25,7 @@ export const I18N_KEYS: readonly I18nKey[] = [
   "common.retry",
   "common.sidebar",
   "common.thread_row_sender",
+  "common.thread_row_sender_placeholder",
   "common.thread_row_snippet",
   "common.thread_row_subject",
   "common.thread_row_time",

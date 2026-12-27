@@ -3,7 +3,7 @@ import { useRef } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { ThreadListItem } from "../../ipc/client";
-import { ThreadList, formatThreadTime } from "./ThreadList";
+import { ThreadList } from "./ThreadList";
 
 // jsdom reports zero-height elements, which would make the virtualizer
 // believe nothing is visible; a fixed viewport height lets it measure.
@@ -67,7 +67,7 @@ function Harness({
 describe("ThreadList", () => {
   afterEach(cleanup);
 
-  it("renders_rows_newest_first", async () => {
+  it("renders_rows_newest_first_by_latest_date", async () => {
     const items = [
       makeItem({ id: "thr-new", latest_date_ms: 3_000 }),
       makeItem({ id: "thr-mid", latest_date_ms: 2_000 }),
@@ -82,44 +82,57 @@ describe("ThreadList", () => {
         .getAllByTestId("thread-row")
         .map((row) => row.dataset.threadId),
     ).toEqual(["thr-new", "thr-mid", "thr-old"]);
-    const firstRow = screen.getAllByTestId("thread-row")[0];
-    expect(firstRow.textContent).toContain(
+  });
+
+  it("row_shows_sender_subject_snippet_and_time", async () => {
+    render(<Harness items={[makeItem({ id: "thr-new", latest_date_ms: 3_000 })]} />);
+    const row = await screen.findByTestId("thread-row");
+    expect(row.textContent).toContain(
       t("common.thread_row_sender", { senders: "sender-thr-new@example.com" }),
     );
-    expect(firstRow.textContent).toContain(
+    expect(row.textContent).toContain(
       t("common.thread_row_subject", { subject: "Subject thr-new" }),
     );
-    expect(firstRow.textContent).toContain(
+    expect(row.textContent).toContain(
       t("common.thread_row_snippet", { snippet: "Snippet thr-new" }),
     );
-    expect(firstRow.textContent).toContain(
+    expect(row.textContent).toContain(
       t("common.thread_row_time", {
-        time: formatThreadTime(3_000),
+        time: new Date(3_000).toLocaleTimeString(),
       }),
     );
   });
 
-  it("unread_badge_only_when_unread_count_at_least_one", async () => {
+  it("row_without_senders_renders_the_em_dash_placeholder", async () => {
+    render(<Harness items={[makeItem({ id: "thr-anon", senders: [] })]} />);
+    const row = await screen.findByTestId("thread-row");
+    expect(row.textContent).toContain(
+      t("common.thread_row_sender_placeholder"),
+    );
+  });
+
+  it("unread_badge_shown_iff_unread_count_at_least_one", async () => {
     const items = [
       makeItem({ id: "thr-unread", unread_count: 2 }),
+      makeItem({ id: "thr-boundary", unread_count: 1 }),
       makeItem({ id: "thr-read", unread_count: 0 }),
     ];
     render(<Harness items={items} />);
     await waitFor(() =>
-      expect(screen.getAllByTestId("thread-row")).toHaveLength(2),
+      expect(screen.getAllByTestId("thread-row")).toHaveLength(3),
     );
     const badges = screen.getAllByTestId("unread-badge");
-    expect(badges).toHaveLength(1);
+    expect(badges).toHaveLength(2);
     expect(badges[0].textContent).toBe(t("common.unread"));
+    const rows = screen.getAllByTestId("thread-row");
     expect(
-      screen
-        .getAllByTestId("thread-row")[0]
-        .querySelector('[data-testid="unread-badge"]'),
+      rows[0].querySelector('[data-testid="unread-badge"]'),
     ).toBeTruthy();
     expect(
-      screen
-        .getAllByTestId("thread-row")[1]
-        .querySelector('[data-testid="unread-badge"]'),
+      rows[1].querySelector('[data-testid="unread-badge"]'),
+    ).toBeTruthy();
+    expect(
+      rows[2].querySelector('[data-testid="unread-badge"]'),
     ).toBeNull();
   });
 
@@ -130,7 +143,7 @@ describe("ThreadList", () => {
     expect(screen.queryByTestId("thread-row")).toBeNull();
   });
 
-  it("row_selection_calls_on_select_thread_and_marks_row_selected", async () => {
+  it("clicking_row_selects_thread", async () => {
     const onSelectThread = vi.fn();
     const items = [
       makeItem({ id: "thr-a" }),

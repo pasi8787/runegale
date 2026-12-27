@@ -105,7 +105,10 @@ export function ThreadList({
             >
               <span>
                 {t("common.thread_row_sender", {
-                  senders: item.senders.join(", "),
+                  senders:
+                    item.senders.length > 0
+                      ? item.senders.join(", ")
+                      : t("common.thread_row_sender_placeholder"),
                 })}
               </span>
               <span>

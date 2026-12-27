@@ -2,9 +2,10 @@ import { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { renderKeys } from "../../scripts/gen-keys.mjs";
 import { t } from "./index";
+import type { I18nKey } from "./keys";
 import { I18N_KEYS } from "./keys";
 
 const i18nDir = dirname(fileURLToPath(import.meta.url));
@@ -346,6 +347,10 @@ function catalogKeys(): string[] {
     );
 }
 
+function tUnchecked(key: string): string {
+  return t(key as I18nKey);
+}
+
 describe("i18n", () => {
   it("t_resolves_key_with_params", () => {
     expect(t("common.thread_row_subject", { subject: 42 })).toBe(
@@ -355,11 +360,23 @@ describe("i18n", () => {
   });
 
   it("missing_key_falls_back_to_english_never_blank", () => {
-    expect(t("common.no_such_key")).toBe("common.no_such_key");
-    expect(t("nowhere.at_all")).toBe("nowhere.at_all");
-    expect(t("states.add_gmail_account")).toBe("Add Gmail account");
+    expect(tUnchecked("common.no_such_key")).toBe("common.no_such_key");
+    expect(tUnchecked("nowhere.at_all")).toBe("nowhere.at_all");
+    expect(tUnchecked("states.add_gmail_account")).toBe("Add Gmail account");
     for (const key of [...I18N_KEYS, "common.no_such_key"]) {
-      expect(t(key).trim().length).toBeGreaterThan(0);
+      expect(tUnchecked(key).trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it("missing_key_warns_once_per_key_in_dev_mode", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      tUnchecked("common.dev_warn_probe");
+      tUnchecked("common.dev_warn_probe");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("common.dev_warn_probe");
+    } finally {
+      warn.mockRestore();
     }
   });
 
@@ -375,7 +392,7 @@ describe("i18n", () => {
 
   it("every_on_disk_catalog_key_resolves_via_t", () => {
     for (const key of catalogKeys()) {
-      expect(t(key), key).not.toBe(key);
+      expect(tUnchecked(key), key).not.toBe(key);
     }
   });
 

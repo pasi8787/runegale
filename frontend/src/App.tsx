@@ -29,6 +29,11 @@ const paneStyle: CSSProperties = {
 
 const THREAD_PAGE_END_THRESHOLD_PX = 200;
 
+interface ThreadsError {
+  error: AccountError;
+  loadMore: boolean;
+}
+
 export function App() {
   const [accounts, setAccounts] = useState<AccountDto[]>([]);
   const [loading, setLoading] = useState(true);
@@ -39,7 +44,7 @@ export function App() {
   const [, setBodiesRevision] = useState(0);
   const [threads, setThreads] = useState<ThreadListItem[]>([]);
   const [threadsLoading, setThreadsLoading] = useState(false);
-  const [threadsError, setThreadsError] = useState<AccountError | null>(null);
+  const [threadsError, setThreadsError] = useState<ThreadsError | null>(null);
   const [nextCursor, setNextCursor] = useState<ThreadCursor | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
     null,
@@ -116,7 +121,7 @@ export function App() {
       })
       .catch((err: unknown) => {
         if (token !== pageRequestRef.current) return;
-        setThreadsError(asAccountError(err));
+        setThreadsError({ error: asAccountError(err), loadMore: false });
       })
       .finally(() => {
         if (token === pageRequestRef.current) setThreadsLoading(false);
@@ -138,21 +143,14 @@ export function App() {
     fetchInitialPage(activeAccountId);
   }, [activeAccountId, fetchInitialPage]);
 
-  const loadMoreThreads = useCallback(() => {
-    const container = threadListRef.current;
+  const requestMoreThreads = useCallback(() => {
     if (
-      container === null ||
       activeAccountId === undefined ||
       nextCursor === null ||
       loadingMoreRef.current
     ) {
       return;
     }
-    const nearEnd =
-      container.scrollTop +
-        container.clientHeight >=
-      container.scrollHeight - THREAD_PAGE_END_THRESHOLD_PX;
-    if (!nearEnd) return;
     loadingMoreRef.current = true;
     const token = pageRequestRef.current;
     listThreads(activeAccountId, null, nextCursor)
@@ -164,12 +162,23 @@ export function App() {
       })
       .catch((err: unknown) => {
         if (token !== pageRequestRef.current) return;
-        setThreadsError(asAccountError(err));
+        setThreadsError({ error: asAccountError(err), loadMore: true });
       })
       .finally(() => {
         if (token === pageRequestRef.current) loadingMoreRef.current = false;
       });
   }, [activeAccountId, nextCursor]);
+
+  const loadMoreThreads = useCallback(() => {
+    const container = threadListRef.current;
+    if (container === null) return;
+    const nearEnd =
+      container.scrollTop +
+        container.clientHeight >=
+      container.scrollHeight - THREAD_PAGE_END_THRESHOLD_PX;
+    if (!nearEnd) return;
+    requestMoreThreads();
+  }, [requestMoreThreads]);
 
   const handleThreadScroll = useCallback(() => {
     const container = threadListRef.current;
@@ -213,12 +222,17 @@ export function App() {
       <section data-testid="thread-list" style={paneStyle}>
         {threadsError && (
           <p data-testid="thread-list-error" role="alert">
-            {threadsError.code}: {threadsError.message}{" "}
+            {threadsError.error.code}: {threadsError.error.message}{" "}
             <button
               type="button"
               data-testid="thread-list-retry"
               onClick={() => {
-                if (activeAccountId !== undefined) fetchInitialPage(activeAccountId);
+                if (activeAccountId === undefined) return;
+                if (threadsError?.loadMore && nextCursor !== null) {
+                  requestMoreThreads();
+                  return;
+                }
+                fetchInitialPage(activeAccountId);
               }}
             >
               {t("common.retry")}

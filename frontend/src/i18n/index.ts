@@ -42,7 +42,18 @@ function catalogText(
   return typeof value === "string" ? value : undefined;
 }
 
-export function t(key: I18nKey | (string & {}), params?: I18nParams): string {
+const warnedMissingKeys = new Set<string>();
+
+function warnMissingKey(key: string): void {
+  if (!import.meta.env.DEV || warnedMissingKeys.has(key)) return;
+  warnedMissingKeys.add(key);
+  console.warn(key);
+}
+
+export function t(
+  key: I18nKey | `errors.${string}`,
+  params?: I18nParams,
+): string {
   const separator = key.indexOf(".");
   const namespace = separator === -1 ? "" : key.slice(0, separator);
   const leaf = separator === -1 ? key : key.slice(separator + 1);
@@ -54,9 +65,16 @@ export function t(key: I18nKey | (string & {}), params?: I18nParams): string {
       if (text !== undefined) break;
     }
   }
-  if (text === undefined) return key;
+  if (text === undefined) {
+    warnMissingKey(key);
+    return key;
+  }
 
   const resolved = interpolate(text, params);
   // Never blank: an empty resolution is treated as missing, key name shown.
-  return resolved.trim() === "" ? key : resolved;
+  if (resolved.trim() === "") {
+    warnMissingKey(key);
+    return key;
+  }
+  return resolved;
 }
