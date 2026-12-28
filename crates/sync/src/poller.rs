@@ -6,9 +6,7 @@ use runegale_gmail::api::GmailApi;
 use runegale_gmail::backoff::Rng;
 use runegale_store::SyncStateRepo;
 
-use crate::incremental::{
-    DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_MAX, IncrementalSync, PollOutcome,
-};
+use crate::incremental::{IncrementalSync, PollOutcome, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_MAX};
 use crate::initial::SyncError;
 
 /// Scheduled poll cadence for issue #61.
@@ -66,11 +64,7 @@ impl<'a, A: GmailApi> SyncPoller<'a, A> {
         self.run(now_ms, true).await
     }
 
-    async fn run(
-        &mut self,
-        now_ms: i64,
-        bypass_backoff: bool,
-    ) -> Result<PollOutcome, SyncError> {
+    async fn run(&mut self, now_ms: i64, bypass_backoff: bool) -> Result<PollOutcome, SyncError> {
         let state = SyncStateRepo::ensure(self.conn, self.account_id)?;
         if !bypass_backoff {
             if let Some(until) = state.backoff_until_ms {
@@ -80,7 +74,9 @@ impl<'a, A: GmailApi> SyncPoller<'a, A> {
             }
             if let Some(next) = state.next_poll_at_ms {
                 if next > now_ms {
-                    return Ok(PollOutcome::NotDue { next_poll_at_ms: next });
+                    return Ok(PollOutcome::NotDue {
+                        next_poll_at_ms: next,
+                    });
                 }
             }
         }
@@ -100,8 +96,14 @@ impl<'a, A: GmailApi> SyncPoller<'a, A> {
                     Some(now_ms + self.interval_ms),
                 )?;
             }
-            PollOutcome::BackedOff { backoff_until_ms, .. } => {
-                SyncStateRepo::set_next_poll_at(self.conn, self.account_id, Some(backoff_until_ms))?;
+            PollOutcome::BackedOff {
+                backoff_until_ms, ..
+            } => {
+                SyncStateRepo::set_next_poll_at(
+                    self.conn,
+                    self.account_id,
+                    Some(backoff_until_ms),
+                )?;
             }
             _ => {}
         }
@@ -125,7 +127,10 @@ pub async fn check_now_all<A: GmailApi>(
     for (account_id, api) in targets {
         let mut poller = SyncPoller::new(*api, conn, account_id);
         let outcome = poller.check_now(now_ms).await;
-        entries.push(CheckNowEntry { account_id: (*account_id).to_owned(), outcome });
+        entries.push(CheckNowEntry {
+            account_id: (*account_id).to_owned(),
+            outcome,
+        });
     }
     entries
 }

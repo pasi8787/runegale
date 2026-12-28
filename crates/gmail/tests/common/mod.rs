@@ -157,11 +157,8 @@ impl StubTokenServer {
             .expect("bind stub token server");
         let endpoint = format!("http://{}", listener.local_addr().expect("stub local addr"));
         let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let queue: Arc<Mutex<VecDeque<StubResponse>>> = Arc::new(Mutex::new(
-            responses
-                .into_iter()
-                .collect(),
-        ));
+        let queue: Arc<Mutex<VecDeque<StubResponse>>> =
+            Arc::new(Mutex::new(responses.into_iter().collect()));
         let accept_requests = requests.clone();
         let accept_queue = queue.clone();
         tokio::spawn(async move {

@@ -5,18 +5,18 @@ pub mod poller;
 pub mod progress;
 
 pub use incremental::{
-    DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_MAX, IncrementalSync, PollOutcome, SyncHealth,
-    sync_health,
+    sync_health, IncrementalSync, PollOutcome, SyncHealth, DEFAULT_BACKOFF_BASE,
+    DEFAULT_BACKOFF_MAX,
 };
 pub use initial::{
     InitialCursor, InitialPhase, InitialSync, InitialSyncReport, ProgressEvent, ProgressSink,
     SyncError,
 };
-pub use lazy_fetch::{LazyBodyFetch, LazyFetchOutcome, cached_thread_bodies, store_thread_bodies};
+pub use lazy_fetch::{cached_thread_bodies, store_thread_bodies, LazyBodyFetch, LazyFetchOutcome};
 pub use poller::{
-    MAX_POLL_INTERVAL_MS, POLL_INTERVAL_MS, CheckNowEntry, SyncPoller, check_now_all,
+    check_now_all, CheckNowEntry, SyncPoller, MAX_POLL_INTERVAL_MS, POLL_INTERVAL_MS,
 };
 pub use progress::{
-    ACCOUNT_STATUS_EVENT, AccountStatusEvents, AccountStatusPayload, EventEmit,
-    SYNC_PROGRESS_EVENT, SyncProgressPayload, TauriProgressSink,
+    AccountStatusEvents, AccountStatusPayload, EventEmit, SyncProgressPayload, TauriProgressSink,
+    ACCOUNT_STATUS_EVENT, SYNC_PROGRESS_EVENT,
 };

@@ -22,9 +22,7 @@ struct BufferWriter {
 // Secret literals must not appear in source: tooling scrubs known secret
 // shapes, so tests build them at runtime instead.
 fn runtime_secret(tag: &str) -> String {
-    let material: String = (0..16u8)
-        .map(|i| char::from(b'a' + (i * 7 % 26)))
-        .collect();
+    let material: String = (0..16u8).map(|i| char::from(b'a' + (i * 7 % 26))).collect();
     format!("{tag}-{material}")
 }
 
@@ -124,7 +122,10 @@ fn span_sensitive_field_is_redacted() {
     let output = String::from_utf8(captured.lock().unwrap().clone()).expect("utf8 output");
     assert!(!output.contains(&token), "output: {output}");
     assert!(output.contains("token=[REDACTED]"), "output: {output}");
-    assert!(output.contains("email=alice@example.com"), "output: {output}");
+    assert!(
+        output.contains("email=alice@example.com"),
+        "output: {output}"
+    );
 }
 
 #[test]
@@ -151,7 +152,9 @@ fn span_record_with_sensitive_field_is_not_leaked() {
 #[test]
 fn redact_form_scrubs_secret_query_params_in_values() {
     let code = runtime_secret("form-code");
-    let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz");
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz"
+    );
     let redacted = redact_form(&[("redirect_uri".to_owned(), url)]);
     assert!(!redacted.contains(&code));
     assert!(redacted.contains("code=[REDACTED]"));
@@ -173,8 +176,14 @@ fn redact_json_scrubs_secret_query_params_in_values() {
 
 #[test]
 fn scrub_query_secrets_leaves_plain_values_untouched() {
-    assert_eq!(scrub_query_secrets("https://gmail.googleapis.com/gmail/v1/users/me"), "https://gmail.googleapis.com/gmail/v1/users/me");
-    assert_eq!(scrub_query_secrets("grant_type=refresh_token"), "grant_type=refresh_token");
+    assert_eq!(
+        scrub_query_secrets("https://gmail.googleapis.com/gmail/v1/users/me"),
+        "https://gmail.googleapis.com/gmail/v1/users/me"
+    );
+    assert_eq!(
+        scrub_query_secrets("grant_type=refresh_token"),
+        "grant_type=refresh_token"
+    );
     assert_eq!(scrub_query_secrets("no equals here"), "no equals here");
 }
 
@@ -263,7 +272,8 @@ fn scrub_query_secrets_is_idempotent() {
 
 #[test]
 fn scrub_query_secrets_leaves_non_sensitive_prose_unchanged() {
-    let message = "Token revoked: the grant expired, please reconnect. detail=invalid_grant reason=expired";
+    let message =
+        "Token revoked: the grant expired, please reconnect. detail=invalid_grant reason=expired";
     assert_eq!(scrub_query_secrets(message), message);
 }
 
@@ -285,7 +295,9 @@ fn scrub_query_secrets_scrubs_fragment_params() {
 #[test]
 fn subscriber_scrubs_query_params_from_url_field() {
     let code = runtime_secret("event-code");
-    let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz");
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz"
+    );
     let (buffer, captured) = capture_buffer();
     let subscriber = tracing_subscriber::fmt::Subscriber::builder()
         .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
@@ -322,7 +334,9 @@ fn subscriber_scrubs_query_params_from_json_body_field() {
 #[test]
 fn subscriber_scrubs_query_params_in_span_fields() {
     let code = runtime_secret("span-url-code");
-    let url = format!("https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz");
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=test&code={code}&state=xyz"
+    );
     let (buffer, captured) = capture_buffer();
     let subscriber = tracing_subscriber::fmt::Subscriber::builder()
         .with_max_level(tracing_subscriber::filter::LevelFilter::DEBUG)
@@ -344,7 +358,10 @@ fn subscriber_scrubs_query_params_in_span_fields() {
     assert!(output.contains("code=[REDACTED]"), "output: {output}");
     assert!(output.contains("client_id=test"), "output: {output}");
     assert!(output.contains("state=xyz"), "output: {output}");
-    assert!(output.contains("email=alice@example.com"), "output: {output}");
+    assert!(
+        output.contains("email=alice@example.com"),
+        "output: {output}"
+    );
 }
 
 #[test]

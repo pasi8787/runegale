@@ -134,10 +134,7 @@ async fn handle_connection(
     }
 }
 
-fn parse_request(
-    raw: &[u8],
-    expected_state: &str,
-) -> Result<AuthorizationCode, LoopbackError> {
+fn parse_request(raw: &[u8], expected_state: &str) -> Result<AuthorizationCode, LoopbackError> {
     let text = String::from_utf8_lossy(raw);
     let mut parts = text.split_whitespace();
     let method = parts.next().unwrap_or_default();
@@ -227,12 +224,16 @@ fn failure_page(reason: &str) -> String {
 
 fn failure_reason(error: &LoopbackError) -> String {
     match error {
-        LoopbackError::StateMismatch => "Sign-in failed: unexpected request. Please try again.".to_owned(),
+        LoopbackError::StateMismatch => {
+            "Sign-in failed: unexpected request. Please try again.".to_owned()
+        }
         LoopbackError::AccessDenied => "Sign-in was cancelled. Please try again.".to_owned(),
         LoopbackError::ProviderError(code) => {
             format!("The provider reported an error ({code}). Please try again.")
         }
-        LoopbackError::MalformedRequest => "Sign-in failed: malformed request. Please try again.".to_owned(),
+        LoopbackError::MalformedRequest => {
+            "Sign-in failed: malformed request. Please try again.".to_owned()
+        }
         LoopbackError::TimedOut => "Sign-in timed out. Please try again.".to_owned(),
         LoopbackError::Cancelled => "Sign-in was cancelled.".to_owned(),
         LoopbackError::Io(_) => "Sign-in failed: network error. Please try again.".to_owned(),

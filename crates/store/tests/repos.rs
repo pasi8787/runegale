@@ -1,10 +1,10 @@
-use rusqlite::Connection;
 use runegale_domain::{Account, AccountStatus, Provider};
 use runegale_store::{
     open_db, AccountRepo, LabelRecord, LabelRepo, MessageLabelRepo, MessageRecord, MessageRepo,
     PageCursor, ParseStatus, PartRecord, PartRepo, RawState, SyncStateRepo, ThreadRecord,
     ThreadRepo,
 };
+use rusqlite::Connection;
 
 struct TempDb {
     #[expect(dead_code, reason = "owns the TempDir for the test's lifetime")]
@@ -56,7 +56,13 @@ fn seed_thread(conn: &Connection, account_id: &str, id: &str, latest_date_ms: i6
     .expect("seed thread");
 }
 
-fn seed_message(conn: &Connection, account_id: &str, thread_id: &str, provider_id: &str, date_ms: i64) -> i64 {
+fn seed_message(
+    conn: &Connection,
+    account_id: &str,
+    thread_id: &str,
+    provider_id: &str,
+    date_ms: i64,
+) -> i64 {
     MessageRepo::upsert(
         conn,
         &MessageRecord {
@@ -99,7 +105,10 @@ fn unread_count_reflects_unread_label_membership() {
     let thread = ThreadRepo::get(&conn, "acc-1", "prov-thr-1")
         .expect("get thread")
         .expect("thread exists");
-    assert_eq!(thread.unread_count, 0, "no UNREAD membership means no badge source");
+    assert_eq!(
+        thread.unread_count, 0,
+        "no UNREAD membership means no badge source"
+    );
     let messages = MessageRepo::list_by_thread(&conn, "thr-1").expect("list messages");
     assert!(messages.iter().all(|m| !m.unread));
 
@@ -117,8 +126,14 @@ fn unread_count_reflects_unread_label_membership() {
 
     MessageLabelRepo::add(&conn, "acc-1", "gmsg-1", "lbl-unread").expect("add UNREAD to gmsg-1");
     let messages = MessageRepo::list_by_thread(&conn, "thr-1").expect("list messages");
-    let gmsg1 = messages.iter().find(|m| m.provider_message_id == "gmsg-1").expect("gmsg-1");
-    let gmsg2 = messages.iter().find(|m| m.provider_message_id == "gmsg-2").expect("gmsg-2");
+    let gmsg1 = messages
+        .iter()
+        .find(|m| m.provider_message_id == "gmsg-1")
+        .expect("gmsg-1");
+    let gmsg2 = messages
+        .iter()
+        .find(|m| m.provider_message_id == "gmsg-2")
+        .expect("gmsg-2");
     assert!(gmsg1.unread);
     assert!(!gmsg2.unread);
     let thread = ThreadRepo::get(&conn, "acc-1", "prov-thr-1")
@@ -171,7 +186,11 @@ fn message_upsert_is_idempotent_on_replay() {
 
     assert_eq!(first_id, second_id, "replay must not create a second row");
     let messages = MessageRepo::list_by_thread(&conn, "thr-1").expect("list messages");
-    assert_eq!(messages.len(), 1, "same Gmail id twice leaves exactly one row");
+    assert_eq!(
+        messages.len(),
+        1,
+        "same Gmail id twice leaves exactly one row"
+    );
     assert_eq!(messages[0].subject, "Second pass");
     assert_eq!(messages[0].raw_state, RawState::Stored);
     assert_eq!(messages[0].parse_status, ParseStatus::Parsed);
@@ -194,8 +213,7 @@ fn thread_list_pagination_cursor_returns_next_page() {
     let mut collected: Vec<String> = Vec::new();
     let mut cursor = None;
     loop {
-        let page = ThreadRepo::list(&conn, "acc-1", 2, cursor.as_ref())
-            .expect("list page");
+        let page = ThreadRepo::list(&conn, "acc-1", 2, cursor.as_ref()).expect("list page");
         if page.is_empty() {
             break;
         }
@@ -244,8 +262,7 @@ fn threads_list_query_returns_paginated_page_in_desc_order() {
         .expect("seed message");
     }
 
-    let first = ThreadRepo::list_items(&conn, "acc-1", None, 2, None)
-        .expect("first page");
+    let first = ThreadRepo::list_items(&conn, "acc-1", None, 2, None).expect("first page");
     let ids: Vec<&str> = first.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(ids, ["thr-5", "thr-4"], "newest-first by latest_date_ms");
     assert_eq!(
@@ -262,8 +279,8 @@ fn threads_list_query_returns_paginated_page_in_desc_order() {
         latest_date_ms: last_of_first.latest_date_ms,
         sync_order: last_of_first.sync_order,
     };
-    let second = ThreadRepo::list_items(&conn, "acc-1", None, 2, Some(&cursor))
-        .expect("second page");
+    let second =
+        ThreadRepo::list_items(&conn, "acc-1", None, 2, Some(&cursor)).expect("second page");
     let ids: Vec<&str> = second.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(ids, ["thr-3", "thr-2"]);
 
@@ -325,10 +342,13 @@ fn threads_list_orders_same_date_ties_by_sync_order() {
         latest_date_ms: page.last().expect("non-empty page").latest_date_ms,
         sync_order: page.last().expect("non-empty page").sync_order,
     };
-    let rest =
-        ThreadRepo::list_items(&conn, "acc-1", None, 2, Some(&cursor)).expect("second page");
+    let rest = ThreadRepo::list_items(&conn, "acc-1", None, 2, Some(&cursor)).expect("second page");
     let ids: Vec<&str> = rest.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(ids, ["thr-c"], "the cursor must resume after the tie-break key, not repeat it");
+    assert_eq!(
+        ids,
+        ["thr-c"],
+        "the cursor must resume after the tie-break key, not repeat it"
+    );
 }
 
 #[test]
@@ -383,7 +403,11 @@ fn upsert_metadata_never_downgrades_a_cached_body() {
         .expect("message row");
     assert_eq!(subject, "New subject");
     assert_eq!(raw_state, RawState::Stored.as_str());
-    assert_eq!(stored_raw, Some(raw), "the cached body must survive a metadata refresh");
+    assert_eq!(
+        stored_raw,
+        Some(raw),
+        "the cached body must survive a metadata refresh"
+    );
 }
 
 #[test]
@@ -401,17 +425,28 @@ fn threads_list_probe_fetch_reveals_whether_another_page_follows() {
 
     let first_probe =
         ThreadRepo::list_items(&conn, "acc-1", None, probe_limit, None).expect("first probe");
-    assert_eq!(first_probe.len(), 3, "probe sees the extra row past the page");
-    assert!(first_probe.len() as i64 > page_limit, "extra row => more pages");
+    assert_eq!(
+        first_probe.len(),
+        3,
+        "probe sees the extra row past the page"
+    );
+    assert!(
+        first_probe.len() as i64 > page_limit,
+        "extra row => more pages"
+    );
 
     let last_of_page = &first_probe[usize::try_from(page_limit).expect("page limit >= 1") - 1];
     let cursor = PageCursor {
         latest_date_ms: last_of_page.latest_date_ms,
         sync_order: last_of_page.sync_order,
     };
-    let second_probe =
-        ThreadRepo::list_items(&conn, "acc-1", None, probe_limit, Some(&cursor)).expect("second probe");
-    assert_eq!(second_probe.len(), 1, "final page returns only the remainder");
+    let second_probe = ThreadRepo::list_items(&conn, "acc-1", None, probe_limit, Some(&cursor))
+        .expect("second probe");
+    assert_eq!(
+        second_probe.len(),
+        1,
+        "final page returns only the remainder"
+    );
     assert!(
         (second_probe.len() as i64) <= page_limit,
         "short probe => no cursor advertised"
@@ -449,10 +484,14 @@ fn threads_list_query_filters_threads_by_location_label_membership() {
         .expect("label inbox message");
     MessageLabelRepo::add(&conn, "acc-1", "gmsg-thr-sent", "lbl-sent").expect("label sent message");
 
-    let inbox = ThreadRepo::list_items(&conn, "acc-1", Some("INBOX"), 10, None)
-        .expect("inbox page");
+    let inbox =
+        ThreadRepo::list_items(&conn, "acc-1", Some("INBOX"), 10, None).expect("inbox page");
     let ids: Vec<&str> = inbox.iter().map(|item| item.id.as_str()).collect();
-    assert_eq!(ids, ["thr-inbox"], "only the thread carrying the INBOX label matches");
+    assert_eq!(
+        ids,
+        ["thr-inbox"],
+        "only the thread carrying the INBOX label matches"
+    );
     assert_eq!(
         inbox[0].senders,
         ["alice@example.com"],
@@ -462,7 +501,8 @@ fn threads_list_query_filters_threads_by_location_label_membership() {
     let sent = ThreadRepo::list_items(&conn, "acc-1", Some("SENT"), 10, None).expect("sent page");
     let ids: Vec<&str> = sent.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(
-        ids, ["thr-sent"],
+        ids,
+        ["thr-sent"],
         "a label on another thread's message must not match"
     );
 
@@ -471,7 +511,10 @@ fn threads_list_query_filters_threads_by_location_label_membership() {
 
     let unknown =
         ThreadRepo::list_items(&conn, "acc-1", Some("DRAFT"), 10, None).expect("unknown location");
-    assert!(unknown.is_empty(), "unknown provider_label_id matches nothing");
+    assert!(
+        unknown.is_empty(),
+        "unknown provider_label_id matches nothing"
+    );
 }
 
 #[test]

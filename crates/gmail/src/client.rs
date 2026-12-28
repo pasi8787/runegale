@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use runegale_domain::{ApiError, ApiErrorCode};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::Deserialize;
 
 use crate::api::{
-    GmailApi, HistoryPage, Label, LabelsPage, Message, MessageFormat, MessagePage, Profile,
-    Thread, ThreadPage, TokenProvider,
+    GmailApi, HistoryPage, Label, LabelsPage, Message, MessageFormat, MessagePage, Profile, Thread,
+    ThreadPage, TokenProvider,
 };
 use crate::oauth::encode_component;
 use crate::redact;
@@ -66,10 +66,7 @@ impl GmailClient {
             builder = builder.query(&[(key.as_str(), value.as_str())]);
         }
         let request = builder
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {token}"),
-            )
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
             .build()
             .map_err(network_error)?;
         tracing::debug!(
@@ -131,15 +128,8 @@ impl GmailApi for GmailClient {
         self.fetch("/threads", &params, "threads", None).await
     }
 
-    async fn get_thread(
-        &self,
-        id: &str,
-        format: MessageFormat,
-    ) -> Result<Thread, ApiError> {
-        let params = [(
-            "format".to_owned(),
-            format.as_str().to_owned(),
-        )];
+    async fn get_thread(&self, id: &str, format: MessageFormat) -> Result<Thread, ApiError> {
+        let params = [("format".to_owned(), format.as_str().to_owned())];
         self.fetch(
             &format!("/threads/{}", encode_component(id)),
             &params,
@@ -159,10 +149,7 @@ impl GmailApi for GmailClient {
     }
 
     async fn get_message(&self, id: &str, format: MessageFormat) -> Result<Message, ApiError> {
-        let params = [(
-            "format".to_owned(),
-            format.as_str().to_owned(),
-        )];
+        let params = [("format".to_owned(), format.as_str().to_owned())];
         self.fetch(
             &format!("/messages/{}", encode_component(id)),
             &params,
@@ -204,7 +191,10 @@ fn list_params(
 fn network_error(error: reqwest::Error) -> ApiError {
     let mut params = BTreeMap::new();
     params.insert("retryable".to_owned(), "true".to_owned());
-    params.insert("detail".to_owned(), redact::scrub_query_secrets(&error.to_string()));
+    params.insert(
+        "detail".to_owned(),
+        redact::scrub_query_secrets(&error.to_string()),
+    );
     ApiError::new(ApiErrorCode::Network, params)
 }
 
@@ -424,7 +414,10 @@ mod tests {
     fn offsets_are_rejected() {
         assert_eq!(parse_utc_timestamp_ms("2026-12-26T12:00:00+08:00"), None);
         assert_eq!(parse_utc_timestamp_ms("2026-12-26T12:00:00-05:00"), None);
-        assert_eq!(parse_utc_timestamp_ms("2026-12-26 12:00:00 UTC+01:00"), None);
+        assert_eq!(
+            parse_utc_timestamp_ms("2026-12-26 12:00:00 UTC+01:00"),
+            None
+        );
         assert_eq!(parse_utc_timestamp_ms("2026-12-26 12:00:00 UTC-5"), None);
     }
 

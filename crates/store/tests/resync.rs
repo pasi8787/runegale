@@ -1,10 +1,10 @@
-use rusqlite::Connection;
 use runegale_domain::{Account, AccountStatus, Provider};
 use runegale_store::{
     delete_and_resync, open_db, AccountRepo, LabelRecord, LabelRepo, MessageLabelRepo,
     MessageRecord, MessageRepo, ParseStatus, PartRecord, PartRepo, RawState, SyncStateRepo,
     ThreadRecord, ThreadRepo,
 };
+use rusqlite::Connection;
 
 struct TempDb {
     #[expect(dead_code, reason = "owns the TempDir for the test's lifetime")]
@@ -127,11 +127,17 @@ fn delete_and_resync_removes_all_provider_rows_for_account() {
     delete_and_resync(&mut conn, "acc-1").expect("delete_and_resync");
 
     assert_eq!(
-        table_count(&conn, "SELECT COUNT(*) FROM threads WHERE account_id = 'acc-1'"),
+        table_count(
+            &conn,
+            "SELECT COUNT(*) FROM threads WHERE account_id = 'acc-1'"
+        ),
         0
     );
     assert_eq!(
-        table_count(&conn, "SELECT COUNT(*) FROM messages WHERE account_id = 'acc-1'"),
+        table_count(
+            &conn,
+            "SELECT COUNT(*) FROM messages WHERE account_id = 'acc-1'"
+        ),
         0
     );
     assert_eq!(
@@ -145,7 +151,10 @@ fn delete_and_resync_removes_all_provider_rows_for_account() {
         "message_labels rows must go with their messages"
     );
     assert_eq!(
-        table_count(&conn, "SELECT COUNT(*) FROM labels WHERE account_id = 'acc-1'"),
+        table_count(
+            &conn,
+            "SELECT COUNT(*) FROM labels WHERE account_id = 'acc-1'"
+        ),
         0
     );
     assert_eq!(
@@ -176,11 +185,17 @@ fn delete_and_resync_leaves_other_accounts_untouched() {
     delete_and_resync(&mut conn, "acc-1").expect("delete_and_resync");
 
     assert_eq!(
-        table_count(&conn, "SELECT COUNT(*) FROM threads WHERE account_id = 'acc-1'"),
+        table_count(
+            &conn,
+            "SELECT COUNT(*) FROM threads WHERE account_id = 'acc-1'"
+        ),
         0
     );
     assert_eq!(
-        table_count(&conn, "SELECT COUNT(*) FROM messages WHERE account_id = 'acc-1'"),
+        table_count(
+            &conn,
+            "SELECT COUNT(*) FROM messages WHERE account_id = 'acc-1'"
+        ),
         0
     );
 

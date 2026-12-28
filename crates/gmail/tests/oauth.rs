@@ -14,9 +14,11 @@ fn pkce_verifier_length_and_charset_valid() {
             verifier.len()
         );
         assert!(
-            verifier
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~'),
+            verifier.chars().all(|c| c.is_ascii_alphanumeric()
+                || c == '-'
+                || c == '_'
+                || c == '.'
+                || c == '~'),
             "verifier contains non-unreserved character: {verifier}"
         );
         assert_eq!(
@@ -75,7 +77,10 @@ fn auth_url_contains_pkce_and_readonly_scope() {
         !url.contains("client_secret"),
         "public client must never embed a secret: {url}"
     );
-    assert_eq!(GMAIL_READONLY_SCOPE, "https://www.googleapis.com/auth/gmail.readonly");
+    assert_eq!(
+        GMAIL_READONLY_SCOPE,
+        "https://www.googleapis.com/auth/gmail.readonly"
+    );
 }
 
 #[test]
@@ -87,8 +92,10 @@ fn token_exchange_params_omit_secret_when_unset() {
         "http://127.0.0.1:54321/",
         None,
     );
-    let as_map: std::collections::BTreeMap<&str, &str> =
-        params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let as_map: std::collections::BTreeMap<&str, &str> = params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     assert_eq!(as_map["grant_type"], "authorization_code");
     assert_eq!(as_map["code"], "auth-code");
     assert_eq!(as_map["code_verifier"], "verifier-value");
@@ -107,8 +114,10 @@ fn token_exchange_params_include_secret_when_set() {
         "http://127.0.0.1:54321/",
         Some("test-client-secret"),
     );
-    let as_map: std::collections::BTreeMap<&str, &str> =
-        params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let as_map: std::collections::BTreeMap<&str, &str> = params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     assert_eq!(as_map["grant_type"], "authorization_code");
     assert_eq!(as_map["code"], "auth-code");
     assert_eq!(as_map["code_verifier"], "verifier-value");

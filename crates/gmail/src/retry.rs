@@ -140,12 +140,9 @@ where
                             (at_ms.saturating_sub(clock.now_ms())).max(0) as u64,
                         )
                         .min(policy.retry_after_cap),
-                        None => next_delay_with(
-                            failures - 1,
-                            policy.base_delay,
-                            policy.max_delay,
-                            rng,
-                        ),
+                        None => {
+                            next_delay_with(failures - 1, policy.base_delay, policy.max_delay, rng)
+                        }
                     },
                 };
                 sleeper.sleep(delay).await;

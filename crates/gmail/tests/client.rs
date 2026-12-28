@@ -71,7 +71,10 @@ async fn parse_failure_detail_does_not_embed_response_text() {
     let server = StubTokenServer::start(vec![(200, body)]).await;
     let client = client_for(&server, "token");
 
-    let error = client.profile().await.expect_err("malformed profile must fail");
+    let error = client
+        .profile()
+        .await
+        .expect_err("malformed profile must fail");
     assert_eq!(error.code(), ApiErrorCode::ParseFailed);
     let detail = error
         .params()
@@ -109,8 +112,14 @@ async fn error_reason_scrubs_embedded_secrets() {
         !reason.contains("ya29.secret-material"),
         "secret query value leaked into reason: {reason}"
     );
-    assert!(reason.contains("state=xyz"), "non-secret values survive: {reason}");
-    assert!(reason.contains("[REDACTED]"), "secret slot is redacted: {reason}");
+    assert!(
+        reason.contains("state=xyz"),
+        "non-secret values survive: {reason}"
+    );
+    assert!(
+        reason.contains("[REDACTED]"),
+        "secret slot is redacted: {reason}"
+    );
 }
 
 #[tokio::test]
@@ -136,13 +145,21 @@ async fn list_threads_builds_expected_url_and_parses_page() {
         server.requests()[0].target,
         "/gmail/v1/users/me/threads?q=in%3Ainbox&maxResults=100"
     );
-    let ids: Vec<&str> = page.threads.iter().map(|thread| thread.id.as_str()).collect();
+    let ids: Vec<&str> = page
+        .threads
+        .iter()
+        .map(|thread| thread.id.as_str())
+        .collect();
     assert_eq!(ids, ["thread-1", "thread-2"]);
     assert_eq!(page.threads[0].messages[0].id, "msg-1");
     assert_eq!(page.next_page_token.as_deref(), Some("page-2"));
 
     let page = client
-        .list_threads("in:inbox", page.next_page_token.as_deref(), DEFAULT_PAGE_SIZE)
+        .list_threads(
+            "in:inbox",
+            page.next_page_token.as_deref(),
+            DEFAULT_PAGE_SIZE,
+        )
         .await
         .expect("second page");
     assert_eq!(
@@ -247,7 +264,10 @@ async fn rate_limit_response_maps_to_retryable_code() {
         Some("true")
     );
 
-    let error = client.profile().await.expect_err("403 rate limit must fail");
+    let error = client
+        .profile()
+        .await
+        .expect_err("403 rate limit must fail");
     assert_eq!(error.code(), ApiErrorCode::Quota);
 
     let error = client
@@ -310,10 +330,7 @@ async fn quota_error_carries_retry_after_hints() {
         error.params().get("retry_after_secs").map(String::as_str),
         Some("30")
     );
-    assert_eq!(
-        error.params().get("retry_after_at_ms"),
-        None
-    );
+    assert_eq!(error.params().get("retry_after_at_ms"), None);
 
     let error = client.profile().await.expect_err("403 with hint must fail");
     assert_eq!(error.code(), ApiErrorCode::Quota);
@@ -321,10 +338,7 @@ async fn quota_error_carries_retry_after_hints() {
         error.params().get("retry_after_at_ms").map(String::as_str),
         Some("1798286400500")
     );
-    assert_eq!(
-        error.params().get("retry_after_secs"),
-        None
-    );
+    assert_eq!(error.params().get("retry_after_secs"), None);
 
     let error = client
         .profile()
@@ -335,22 +349,22 @@ async fn quota_error_carries_retry_after_hints() {
         Some("1798286400500")
     );
 
-    let error = client.profile().await.expect_err("garbage header must fail");
+    let error = client
+        .profile()
+        .await
+        .expect_err("garbage header must fail");
     assert_eq!(
         error.params().get("retry_after_secs"),
         None,
         "unparseable Retry-After must not propagate"
     );
 
-    let error = client.profile().await.expect_err("plain quota error must fail");
-    assert_eq!(
-        error.params().get("retry_after_secs"),
-        None
-    );
-    assert_eq!(
-        error.params().get("retry_after_at_ms"),
-        None
-    );
+    let error = client
+        .profile()
+        .await
+        .expect_err("plain quota error must fail");
+    assert_eq!(error.params().get("retry_after_secs"), None);
+    assert_eq!(error.params().get("retry_after_at_ms"), None);
 }
 
 struct MaxRng;
@@ -422,7 +436,8 @@ fn backoff_jitter_stays_within_bounds() {
     for (attempt, base_ms, max_ms) in cases {
         let base = Duration::from_millis(base_ms);
         let max = Duration::from_millis(max_ms);
-        let cap = Duration::from_millis(independent_cap(base_ms as u128, attempt, max_ms as u128) as u64);
+        let cap =
+            Duration::from_millis(independent_cap(base_ms as u128, attempt, max_ms as u128) as u64);
         for _ in 0..500 {
             let delay = next_delay_with(attempt, base, max, &mut rng);
             assert!(

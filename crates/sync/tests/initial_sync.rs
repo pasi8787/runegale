@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection};
 
 use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode, Provider};
@@ -15,10 +15,10 @@ use runegale_gmail::api::{
     GmailApi, HistoryPage, Label, Message, MessageBodyData, MessageFormat, MessageHeader,
     MessagePage, MessagePart, Profile, Thread, ThreadPage,
 };
-use runegale_store::{AccountRepo, SyncStateRepo, ThreadRecord, ThreadRepo, open_db};
+use runegale_store::{open_db, AccountRepo, SyncStateRepo, ThreadRecord, ThreadRepo};
 use runegale_sync::{
     IncrementalSync, InitialCursor, InitialPhase, InitialSync, PollOutcome, ProgressEvent,
-    ProgressSink, SyncPoller, SyncError,
+    ProgressSink, SyncError, SyncPoller,
 };
 
 const ACCOUNT_ID: &str = "acct-1";
@@ -79,8 +79,14 @@ impl FakeGmailApi {
         let st = self.state.get_mut().unwrap();
         for id in ids {
             let id = (*id).to_owned();
-            st.threads
-                .insert(id.clone(), Thread { id: id.clone(), history_id: None, messages: vec![] });
+            st.threads.insert(
+                id.clone(),
+                Thread {
+                    id: id.clone(),
+                    history_id: None,
+                    messages: vec![],
+                },
+            );
             st.thread_ids.push(id);
         }
         self
@@ -97,7 +103,11 @@ impl FakeGmailApi {
     }
 
     fn with_get_not_found(mut self, id: &str) -> Self {
-        self.state.get_mut().unwrap().not_found_gets.push((*id).to_owned());
+        self.state
+            .get_mut()
+            .unwrap()
+            .not_found_gets
+            .push((*id).to_owned());
         self
     }
 
@@ -120,7 +130,12 @@ impl FakeGmailApi {
 
 impl GmailApi for FakeGmailApi {
     async fn profile(&self) -> Result<Profile, ApiError> {
-        self.state.lock().unwrap().profile.clone().ok_or_else(network_error)
+        self.state
+            .lock()
+            .unwrap()
+            .profile
+            .clone()
+            .ok_or_else(network_error)
     }
 
     async fn list_labels(&self) -> Result<Vec<Label>, ApiError> {
@@ -142,16 +157,25 @@ impl GmailApi for FakeGmailApi {
             .and_then(|t| t.parse::<usize>().ok())
             .unwrap_or(0)
             .min(st.thread_ids.len());
-        let end = start.saturating_add(page_size as usize).min(st.thread_ids.len());
+        let end = start
+            .saturating_add(page_size as usize)
+            .min(st.thread_ids.len());
         let ids: Vec<String> = st.thread_ids[start..end].to_vec();
         // The Gmail API returns threads without message payloads in list responses;
         // bodies are fetched lazily by incremental sync (ADR 0009).
         let threads: Vec<Thread> = ids
             .iter()
             .filter_map(|id| st.threads.get(id))
-            .map(|t| Thread { messages: vec![], ..t.clone() })
+            .map(|t| Thread {
+                messages: vec![],
+                ..t.clone()
+            })
             .collect();
-        let mut next = if end < st.thread_ids.len() { Some(end.to_string()) } else { None };
+        let mut next = if end < st.thread_ids.len() {
+            Some(end.to_string())
+        } else {
+            None
+        };
         if let Some(token) = &st.repeat_page_token {
             next = Some(token.clone());
         }
@@ -178,7 +202,11 @@ impl GmailApi for FakeGmailApi {
         _query: &str,
         _page_token: Option<&str>,
     ) -> Result<MessagePage, ApiError> {
-        Ok(MessagePage { messages: vec![], next_page_token: None, result_size_estimate: None })
+        Ok(MessagePage {
+            messages: vec![],
+            next_page_token: None,
+            result_size_estimate: None,
+        })
     }
 
     async fn get_message(&self, _id: &str, _format: MessageFormat) -> Result<Message, ApiError> {
@@ -191,7 +219,11 @@ impl GmailApi for FakeGmailApi {
         _page_token: Option<&str>,
     ) -> Result<HistoryPage, ApiError> {
         self.state.lock().unwrap().history_calls += 1;
-        Ok(HistoryPage { history: vec![], next_page_token: None, history_id: None })
+        Ok(HistoryPage {
+            history: vec![],
+            next_page_token: None,
+            history_id: None,
+        })
     }
 }
 
@@ -303,8 +335,14 @@ fn headered_msg(
     message.internal_date = Some((*internal_date).to_owned());
     message.payload = Some(text_part(
         vec![
-            MessageHeader { name: "Subject".to_owned(), value: (*subject).to_owned() },
-            MessageHeader { name: "From".to_owned(), value: "sender@example.com".to_owned() },
+            MessageHeader {
+                name: "Subject".to_owned(),
+                value: (*subject).to_owned(),
+            },
+            MessageHeader {
+                name: "From".to_owned(),
+                value: "sender@example.com".to_owned(),
+            },
         ],
         "text/plain",
         "body",
@@ -313,7 +351,11 @@ fn headered_msg(
 }
 
 fn thread_with(id: &str, messages: Vec<Message>) -> Thread {
-    Thread { id: (*id).to_owned(), history_id: None, messages }
+    Thread {
+        id: (*id).to_owned(),
+        history_id: None,
+        messages,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,11 +383,15 @@ fn read_history_id(conn: &Connection, account_id: &str) -> Option<String> {
 }
 
 fn account_status(conn: &Connection) -> AccountStatus {
-    AccountRepo::get(conn, ACCOUNT_ID).expect("account query").expect("account row").status
+    AccountRepo::get(conn, ACCOUNT_ID)
+        .expect("account query")
+        .expect("account row")
+        .status
 }
 
 fn count_rows(conn: &Connection, sql: &str) -> i64 {
-    conn.query_row(sql, params![ACCOUNT_ID], |r| r.get(0)).expect("count query")
+    conn.query_row(sql, params![ACCOUNT_ID], |r| r.get(0))
+        .expect("count query")
 }
 
 fn count_threads(conn: &Connection) -> i64 {
@@ -393,7 +439,10 @@ async fn phase_a_stores_history_id_and_labels() {
     };
 
     assert_eq!(report.history_id.as_deref(), Some("history-42"));
-    assert_eq!(read_history_id(&db.conn, ACCOUNT_ID).as_deref(), Some("history-42"));
+    assert_eq!(
+        read_history_id(&db.conn, ACCOUNT_ID).as_deref(),
+        Some("history-42")
+    );
     assert_eq!(count_labels(&db.conn), 2);
 
     let labels: Vec<(String, String, String)> = db
@@ -412,7 +461,11 @@ async fn phase_a_stores_history_id_and_labels() {
     assert_eq!(
         labels,
         vec![
-            ("lbl-inbox".to_owned(), "INBOX".to_owned(), "system".to_owned()),
+            (
+                "lbl-inbox".to_owned(),
+                "INBOX".to_owned(),
+                "system".to_owned()
+            ),
             ("lbl-work".to_owned(), "Work".to_owned(), "user".to_owned()),
         ]
     );
@@ -434,8 +487,7 @@ async fn phase_b_persists_cursor_after_each_page() {
 
     // Run 1: crash during page 3 of phase B (pages 1 and 2 already committed).
     let result = {
-        let mut sync =
-            InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(2);
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(2);
         sync.run().await
     };
     assert!(result.is_err(), "run must fail when list_threads fails");
@@ -466,7 +518,10 @@ async fn phase_b_persists_cursor_after_each_page() {
     assert_eq!(count_threads(&db.conn), 5);
     assert_eq!(report.threads_indexed, 5);
     let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
-    assert!(cursor.completed, "the final page must commit the completion flag");
+    assert!(
+        cursor.completed,
+        "the final page must commit the completion flag"
+    );
 }
 
 #[tokio::test]
@@ -479,9 +534,10 @@ async fn phase_b_errors_when_page_token_does_not_advance() {
         .repeat_page_token("1");
 
     let error = {
-        let mut sync =
-            InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(2);
-        sync.run().await.expect_err("a repeating page token must fail the sync")
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(2);
+        sync.run()
+            .await
+            .expect_err("a repeating page token must fail the sync")
     };
 
     assert!(
@@ -499,20 +555,26 @@ async fn phase_b_errors_when_page_token_does_not_advance() {
 async fn phase_b_rejects_zero_page_size() {
     let mut db = setup();
     let sink = NullSink;
-    let fake =
-        FakeGmailApi::new().with_profile("history-42", 3).with_thread_ids(&["t1", "t2", "t3"]);
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 3)
+        .with_thread_ids(&["t1", "t2", "t3"]);
 
     let error = {
-        let mut sync =
-            InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(0);
-        sync.run().await.expect_err("zero page size must fail the sync")
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(0);
+        sync.run()
+            .await
+            .expect_err("zero page size must fail the sync")
     };
 
     assert!(
         matches!(error, SyncError::Protocol(_)),
         "unexpected error: {error}"
     );
-    assert_eq!(fake.list_call_count(), 0, "no listing call may run with page size 0");
+    assert_eq!(
+        fake.list_call_count(),
+        0,
+        "no listing call may run with page size 0"
+    );
 }
 
 #[tokio::test]
@@ -526,11 +588,23 @@ async fn initial_sync_fetches_thread_metadata_but_never_stores_bodies() {
         .with_profile("history-42", 2)
         .with_thread(thread_with(
             "t1",
-            vec![headered_msg("m1", "t1", "Subject One", "snippet one", "1700000001000")],
+            vec![headered_msg(
+                "m1",
+                "t1",
+                "Subject One",
+                "snippet one",
+                "1700000001000",
+            )],
         ))
         .with_thread(thread_with(
             "t2",
-            vec![headered_msg("m2", "t2", "Subject Two", "snippet two", "1700000002000")],
+            vec![headered_msg(
+                "m2",
+                "t2",
+                "Subject Two",
+                "snippet two",
+                "1700000002000",
+            )],
         ));
 
     let report = {
@@ -548,7 +622,10 @@ async fn initial_sync_fetches_thread_metadata_but_never_stores_bodies() {
     assert_eq!(count_threads(&db.conn), 2);
     assert_eq!(report.messages_stored, 2);
     assert_eq!(
-        count_rows(&db.conn, "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND raw IS NULL"),
+        count_rows(
+            &db.conn,
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND raw IS NULL"
+        ),
         2,
         "metadata rows must never cache bodies"
     );
@@ -564,10 +641,16 @@ async fn initial_sync_fetches_thread_metadata_but_never_stores_bodies() {
         .expect("thread row");
     assert_eq!(subject, "Subject Two");
     assert_eq!(snippet, "snippet two");
-    assert_eq!(latest, 1_700_000_002_000, "the thread date must drive newest-first sorting");
+    assert_eq!(
+        latest, 1_700_000_002_000,
+        "the thread date must drive newest-first sorting"
+    );
 
     let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
-    assert!(cursor.completed, "the final page must commit the completion flag");
+    assert!(
+        cursor.completed,
+        "the final page must commit the completion flag"
+    );
     let progress: String = db
         .conn
         .query_row(
@@ -577,8 +660,7 @@ async fn initial_sync_fetches_thread_metadata_but_never_stores_bodies() {
         )
         .expect("progress row");
     assert_eq!(
-        progress,
-        r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+        progress, r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
         "a completed metadata pass must be marked done"
     );
 }
@@ -600,11 +682,16 @@ async fn undated_threads_keep_list_order_until_metadata_arrives() {
     };
     assert_eq!(report.threads_indexed, 3);
 
-    let items =
-        ThreadRepo::list_items(&db.conn, ACCOUNT_ID, None, 10, None).expect("list items");
-    let order: Vec<&str> =
-        items.iter().map(|item| item.provider_thread_id.as_str()).collect();
-    assert_eq!(order, vec!["t1", "t2", "t3"], "undated threads keep newest-first list order");
+    let items = ThreadRepo::list_items(&db.conn, ACCOUNT_ID, None, 10, None).expect("list items");
+    let order: Vec<&str> = items
+        .iter()
+        .map(|item| item.provider_thread_id.as_str())
+        .collect();
+    assert_eq!(
+        order,
+        vec!["t1", "t2", "t3"],
+        "undated threads keep newest-first list order"
+    );
     assert!(items.iter().all(|item| item.latest_date_ms == 0));
 }
 
@@ -750,12 +837,14 @@ async fn incremental_polling_is_blocked_while_initial_sync_is_incomplete() {
 
     // Phase A persists history_id; phase B aborts while listing page 2.
     let result = {
-        let mut sync =
-            InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(1);
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink).with_page_size(1);
         sync.run().await
     };
     assert!(result.is_err(), "initial sync must fail mid phase B");
-    assert_eq!(read_history_id(&db.conn, ACCOUNT_ID).as_deref(), Some("history-42"));
+    assert_eq!(
+        read_history_id(&db.conn, ACCOUNT_ID).as_deref(),
+        Some("history-42")
+    );
 
     let outcome = {
         let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
@@ -776,7 +865,11 @@ async fn incremental_polling_is_blocked_while_initial_sync_is_incomplete() {
         outcome.expect("second tick must not error"),
         PollOutcome::NeedsInitialSync
     );
-    assert_eq!(fake.history_call_count(), 0, "a refused poll must not call history.list");
+    assert_eq!(
+        fake.history_call_count(),
+        0,
+        "a refused poll must not call history.list"
+    );
     assert_eq!(
         account_status(&db.conn),
         AccountStatus::Connected,
@@ -856,7 +949,10 @@ async fn pre_upgrade_completed_account_heals_missing_completion_flag() {
         "healing must not re-run any phase"
     );
     let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
-    assert!(cursor.completed, "the first run must persist the completion flag");
+    assert!(
+        cursor.completed,
+        "the first run must persist the completion flag"
+    );
     let progress: String = db
         .conn
         .query_row(
@@ -872,7 +968,11 @@ async fn pre_upgrade_completed_account_heals_missing_completion_flag() {
         poller.tick(NOW).await
     };
     assert_eq!(outcome.expect("tick must succeed"), PollOutcome::UpToDate);
-    assert_eq!(fake.history_call_count(), 1, "polling must proceed once the flag is healed");
+    assert_eq!(
+        fake.history_call_count(),
+        1,
+        "polling must proceed once the flag is healed"
+    );
 }
 
 #[tokio::test]
@@ -914,11 +1014,23 @@ async fn legacy_stage_c_resumes_at_metadata_phase_without_relisting() {
         .with_profile("history-42", 0)
         .with_thread(thread_with(
             "t1",
-            vec![headered_msg("m1", "t1", "One", "snippet one", "1700000001000")],
+            vec![headered_msg(
+                "m1",
+                "t1",
+                "One",
+                "snippet one",
+                "1700000001000",
+            )],
         ))
         .with_thread(thread_with(
             "t2",
-            vec![headered_msg("m2", "t2", "Two", "snippet two", "1700000002000")],
+            vec![headered_msg(
+                "m2",
+                "t2",
+                "Two",
+                "snippet two",
+                "1700000002000",
+            )],
         ));
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
@@ -956,7 +1068,11 @@ async fn legacy_stage_c_resumes_at_metadata_phase_without_relisting() {
         poller.tick(NOW).await
     };
     assert_eq!(outcome.expect("tick must succeed"), PollOutcome::UpToDate);
-    assert_eq!(fake.history_call_count(), 1, "polling must proceed for stage 'c' accounts");
+    assert_eq!(
+        fake.history_call_count(),
+        1,
+        "polling must proceed for stage 'c' accounts"
+    );
 }
 
 #[tokio::test]
@@ -997,7 +1113,13 @@ async fn flagless_cursor_heal_preserves_phase_c_metadata_marker() {
         .with_profile("history-42", 0)
         .with_thread(thread_with(
             "t1",
-            vec![headered_msg("m1", "t1", "One", "snippet one", "1700000001000")],
+            vec![headered_msg(
+                "m1",
+                "t1",
+                "One",
+                "snippet one",
+                "1700000001000",
+            )],
         ));
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
@@ -1076,11 +1198,23 @@ async fn pre_upgrade_done_account_enriches_undated_threads() {
         .with_profile("history-42", 0)
         .with_thread(thread_with(
             "t1",
-            vec![headered_msg("m1", "t1", "One", "snippet one", "1700000001000")],
+            vec![headered_msg(
+                "m1",
+                "t1",
+                "One",
+                "snippet one",
+                "1700000001000",
+            )],
         ))
         .with_thread(thread_with(
             "t2",
-            vec![headered_msg("m2", "t2", "Two", "snippet two", "1700000002000")],
+            vec![headered_msg(
+                "m2",
+                "t2",
+                "Two",
+                "snippet two",
+                "1700000002000",
+            )],
         ));
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
@@ -1131,12 +1265,14 @@ async fn pre_upgrade_done_account_enriches_undated_threads() {
         )
         .expect("progress row");
     assert_eq!(
-        progress,
-        r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+        progress, r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
         "the heal must mark the metadata pass done so it runs once"
     );
     let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
-    assert!(cursor.completed, "the completion flag must survive the heal");
+    assert!(
+        cursor.completed,
+        "the completion flag must survive the heal"
+    );
 
     let outcome = {
         let mut poller = SyncPoller::new(&fake, &mut db.conn, ACCOUNT_ID);
@@ -1197,7 +1333,13 @@ async fn pre_fix_ticked_account_heals_undated_threads_without_resync() {
         .with_profile("history-42", 0)
         .with_thread(thread_with(
             "t1",
-            vec![headered_msg("m1", "t1", "One", "snippet one", "1700000001000")],
+            vec![headered_msg(
+                "m1",
+                "t1",
+                "One",
+                "snippet one",
+                "1700000001000",
+            )],
         ));
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
@@ -1276,7 +1418,13 @@ async fn phase_c_resume_enriches_only_still_undated_threads() {
         .with_profile("history-42", 0)
         .with_thread(thread_with(
             "t2",
-            vec![headered_msg("m2", "t2", "Two", "snippet two", "1700000002000")],
+            vec![headered_msg(
+                "m2",
+                "t2",
+                "Two",
+                "snippet two",
+                "1700000002000",
+            )],
         ));
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
@@ -1340,7 +1488,13 @@ async fn phase_c_tolerates_threads_deleted_server_side() {
         .with_profile("history-42", 0)
         .with_thread(thread_with(
             "t2",
-            vec![headered_msg("m2", "t2", "Two", "snippet two", "1700000002000")],
+            vec![headered_msg(
+                "m2",
+                "t2",
+                "Two",
+                "snippet two",
+                "1700000002000",
+            )],
         ))
         .with_get_not_found("t1");
     {
@@ -1358,9 +1512,7 @@ async fn phase_c_tolerates_threads_deleted_server_side() {
     let dates: HashMap<String, i64> = {
         let mut stmt = db
             .conn
-            .prepare(
-                "SELECT provider_thread_id, latest_date_ms FROM threads WHERE account_id = ?1",
-            )
+            .prepare("SELECT provider_thread_id, latest_date_ms FROM threads WHERE account_id = ?1")
             .expect("prepare");
         stmt.query_map(params![ACCOUNT_ID], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
@@ -1401,8 +1553,7 @@ async fn phase_c_tolerates_threads_deleted_server_side() {
         )
         .expect("progress row");
     assert_eq!(
-        progress,
-        r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+        progress, r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
         "the marker must be written even when threads were skipped"
     );
 

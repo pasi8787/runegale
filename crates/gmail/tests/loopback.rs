@@ -31,15 +31,17 @@ async fn send_callback_response(port: u16, target: &str) -> String {
         .await
         .expect("callback request must be writable");
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.expect("response must be readable");
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("response must be readable");
     String::from_utf8(response).expect("response must be valid UTF-8")
 }
 
 #[tokio::test]
 async fn listener_returns_code_on_valid_state() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
     assert!(receiver.redirect_uri().starts_with("http://127.0.0.1:"));
 
@@ -56,9 +58,8 @@ async fn listener_returns_code_on_valid_state() {
 
 #[tokio::test]
 async fn listener_rejects_mismatched_state() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
 
     let waiter = Arc::clone(&receiver);
@@ -72,9 +73,8 @@ async fn listener_rejects_mismatched_state() {
 
 #[tokio::test]
 async fn listener_extracts_error_param() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
 
     let waiter = Arc::clone(&receiver);
@@ -88,9 +88,8 @@ async fn listener_extracts_error_param() {
 
 #[tokio::test]
 async fn listener_surfaces_other_provider_errors() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
 
     let waiter = Arc::clone(&receiver);
@@ -107,19 +106,14 @@ async fn listener_surfaces_other_provider_errors() {
 
 #[tokio::test]
 async fn callback_response_is_200_html_page_for_success() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
 
     let waiter = Arc::clone(&receiver);
     let handle = tokio::spawn(async move { waiter.wait("expected-state").await });
 
-    let response = send_callback_response(
-        port,
-        "/?code=auth-code-42&state=expected-state",
-    )
-    .await;
+    let response = send_callback_response(port, "/?code=auth-code-42&state=expected-state").await;
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(response.contains("Content-Type: text/html"));
     assert!(response.contains("Signed in to Runegale. You can close this tab."));
@@ -132,9 +126,8 @@ async fn callback_response_is_200_html_page_for_success() {
 
 #[tokio::test]
 async fn callback_response_is_200_html_page_for_failure() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
 
     let waiter = Arc::clone(&receiver);
@@ -154,9 +147,8 @@ async fn callback_response_is_200_html_page_for_failure() {
 
 #[tokio::test]
 async fn callback_response_escapes_provider_error_text() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(5)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
 
     let waiter = Arc::clone(&receiver);
@@ -229,9 +221,8 @@ async fn post_accept_stall_times_out() {
 
 #[tokio::test]
 async fn post_accept_cancel_returns_cancelled() {
-    let receiver = Arc::new(
-        CallbackReceiver::bind(None, Duration::from_secs(60)).expect("bind on 127.0.0.1"),
-    );
+    let receiver =
+        Arc::new(CallbackReceiver::bind(None, Duration::from_secs(60)).expect("bind on 127.0.0.1"));
     let port = receiver.port();
 
     let waiter = Arc::clone(&receiver);

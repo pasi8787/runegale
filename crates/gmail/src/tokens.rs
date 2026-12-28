@@ -261,7 +261,10 @@ impl<V: TokenVault> TokenStore<V> {
         if let Some(refresh_token) = response.refresh_token {
             let scope = response.scope.or(current_scope);
             if self.email.is_empty() {
-                self.pending_refresh = Some(PendingRefresh { refresh_token, scope });
+                self.pending_refresh = Some(PendingRefresh {
+                    refresh_token,
+                    scope,
+                });
             } else {
                 let stored = StoredToken {
                     refresh_token,

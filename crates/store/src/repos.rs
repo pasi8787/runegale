@@ -1,5 +1,5 @@
-use rusqlite::{params, Connection, OptionalExtension};
 use runegale_domain::{Account, AccountStatus, Provider};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     LabelRecord, MessageRecord, MessageSummary, PageCursor, PartRecord, StoreError, SyncState,
@@ -99,9 +99,9 @@ impl AccountRepo {
         let Some((id, provider_raw, email, display_name, status_raw)) = row else {
             return Ok(None);
         };
-        let provider: Provider = provider_raw.parse().map_err(|_| {
-            StoreError::InvalidValue(format!("invalid provider {provider_raw:?}"))
-        })?;
+        let provider: Provider = provider_raw
+            .parse()
+            .map_err(|_| StoreError::InvalidValue(format!("invalid provider {provider_raw:?}")))?;
         let status: AccountStatus = status_raw.parse().map_err(|_| {
             StoreError::InvalidValue(format!("invalid account status {status_raw:?}"))
         })?;
@@ -227,7 +227,16 @@ impl ThreadRepo {
         )?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, provider_thread_id, subject, snippet, senders_raw, latest_date_ms, unread_count, sync_order) = row?;
+            let (
+                id,
+                provider_thread_id,
+                subject,
+                snippet,
+                senders_raw,
+                latest_date_ms,
+                unread_count,
+                sync_order,
+            ) = row?;
             let senders = match senders_raw {
                 Some(raw) => serde_json::from_str(&raw)?,
                 None => Vec::new(),
@@ -316,10 +325,7 @@ impl MessageRepo {
     /// ADR 0010: metadata-only refresh for threads discovered by initial sync.
     /// The conflict path never touches `raw`/`raw_state`/`parse_status`, so a
     /// body cached on open is never downgraded by a later metadata upsert.
-    pub fn upsert_metadata(
-        conn: &Connection,
-        message: &MessageRecord,
-    ) -> Result<i64, StoreError> {
+    pub fn upsert_metadata(conn: &Connection, message: &MessageRecord) -> Result<i64, StoreError> {
         let senders = serde_json::to_string(&message.senders)?;
         conn.execute(
             "INSERT INTO messages (account_id, thread_id, provider_message_id, subject, senders,
@@ -376,7 +382,18 @@ impl MessageRepo {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, thread_id, provider_message_id, subject, senders_raw, date_ms, unread, snippet, raw_state, parse_status) = row?;
+            let (
+                id,
+                thread_id,
+                provider_message_id,
+                subject,
+                senders_raw,
+                date_ms,
+                unread,
+                snippet,
+                raw_state,
+                parse_status,
+            ) = row?;
             out.push(MessageSummary {
                 id,
                 thread_id,

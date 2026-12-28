@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::RngCore;
-use rusqlite::Connection;
 use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode, Provider};
 use runegale_store::{AccountRepo, StoreError};
+use rusqlite::Connection;
 
-use crate::api::{GmailApi, TokenProvider, token_provider};
+use crate::api::{token_provider, GmailApi, TokenProvider};
 use crate::loopback::{CallbackReceiver, LoopbackError};
 use crate::oauth;
 use crate::tokens::{Clock, TokenError, TokenStore};
@@ -186,7 +186,11 @@ impl<G: GmailApi> ConnectFlow<G> {
         match exchange {
             Ok(_) => {}
             Err(error) => {
-                let mode = if existing.is_some() { "reconnect" } else { "connect" };
+                let mode = if existing.is_some() {
+                    "reconnect"
+                } else {
+                    "connect"
+                };
                 tracing::error!(
                     mode,
                     error_kind = error.kind(),
@@ -300,7 +304,9 @@ impl FlowError {
             Self::MissingClientId => "missing_client_id",
             Self::MissingClientSecret => "missing_client_secret",
             Self::Loopback(
-                LoopbackError::Cancelled | LoopbackError::AccessDenied | LoopbackError::StateMismatch,
+                LoopbackError::Cancelled
+                | LoopbackError::AccessDenied
+                | LoopbackError::StateMismatch,
             ) => "cancelled",
             Self::Loopback(LoopbackError::TimedOut) => "timeout",
             Self::Loopback(_) => "loopback",
