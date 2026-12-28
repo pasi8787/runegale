@@ -33,6 +33,7 @@ OS: Windows 11
 - Unified cross-account inbox
 - IMAP, POP3, EWS, self-hosted servers (ADR-0001)
 - Attachment-content search and attachment-filename search
+- Offline whole-mailbox body search — server-side search requires a connection (v1; §3.8)
 - Inline images and logos in Signatures (v1)
 - Automatic signature appending (v1: manual insertion only)
 - Per-sender remote-image exceptions ("always load from this sender") — v1 loads remote images per message only, never remembered
@@ -100,3 +101,11 @@ Mail HTML MUST render in a sandboxed context; mail-authored scripts, forms, ifra
 - **Running** (window visible) ⇄ **Minimized** (taskbar) ⇄ **Tray** (no window; still syncing, still notifying).
 - Close (X) → Tray. Tray icon click → restore to last **Session**. Quit only from the tray menu.
 - Cold launch → first Account's inbox (no session restore). Restore-from-tray → exact Session (Account, view, selection, scroll position).
+
+### 3.8 Connectivity scope (v1)
+
+Decided in ADR-0011 (#84). The v1 offline guarantee covers cached content only:
+
+- **Available offline:** browsing cached Threads/Messages; opening Threads whose Messages are cached; searching the local cache (G6 measures this layer); compose and send queued as Queued Operations (§3.3) and delivered on reconnect; the Undo-Send Window.
+- **Requires a connection:** whole-mailbox body search (server-side `q=`); opening Threads whose Messages are not cached (bodies are lazy-fetched per ADR-0009); new-mail visibility (G3); Labels/Folders structure sync.
+- Search results MUST indicate which layer served them, and the UI MUST distinguish "sync not complete" (transient, until phase C finishes) from "offline" (structural) with distinct indicators.
