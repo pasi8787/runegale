@@ -103,8 +103,8 @@ mod tests {
     fn unexpected_deserialization_error_does_not_embed_secret_text() {
         let fragment = "fragment-that-would-leak";
         let secret = format!(r#"{{"refresh_token": "rt", "obtained_at": "{fragment}"}}"#);
-        let error = stored_token_from_secret(&secret)
-            .expect_err("malformed stored token is rejected");
+        let error =
+            stored_token_from_secret(&secret).expect_err("malformed stored token is rejected");
         let message = format!("{error:?}");
         assert!(!message.contains(fragment), "message: {message}");
         assert!(

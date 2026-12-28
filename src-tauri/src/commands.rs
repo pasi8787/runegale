@@ -3,8 +3,8 @@ use runegale_gmail::flow::FlowError;
 use runegale_gmail::retry::QuotaRetryPolicy;
 use runegale_store::{AccountRepo, PageCursor, StoreError, ThreadListItem, ThreadRepo};
 use runegale_sync::{LazyFetchOutcome, PollOutcome};
-use serde::Serialize;
 use serde::ser::SerializeMap;
+use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::state::{AppState, LazyFetchError, SyncCheckError};
@@ -249,7 +249,10 @@ pub struct CheckNowDto {
 }
 
 impl CheckNowDto {
-    fn from_entry(account_id: &str, outcome: &Result<PollOutcome, runegale_sync::SyncError>) -> Self {
+    fn from_entry(
+        account_id: &str,
+        outcome: &Result<PollOutcome, runegale_sync::SyncError>,
+    ) -> Self {
         Self {
             account_id: account_id.to_owned(),
             outcome: outcome.as_ref().map_or("error", outcome_str),
@@ -304,9 +307,7 @@ pub fn account_check_now(
 }
 
 #[tauri::command]
-pub fn check_now_global(
-    state: State<'_, AppState>,
-) -> Result<Vec<CheckNowDto>, SyncCheckError> {
+pub fn check_now_global(state: State<'_, AppState>) -> Result<Vec<CheckNowDto>, SyncCheckError> {
     let entries = sync_runtime().block_on(state.engine().check_now_all())?;
     Ok(entries
         .iter()

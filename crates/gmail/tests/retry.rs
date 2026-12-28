@@ -5,7 +5,7 @@ use std::time::Duration;
 use runegale_domain::{ApiError, ApiErrorCode};
 use runegale_gmail::backoff::Rng;
 use runegale_gmail::retry::{
-    Clock, QuotaRetryPolicy, Sleeper, with_quota_retry_env, DEFAULT_RETRY_AFTER_CAP,
+    with_quota_retry_env, Clock, QuotaRetryPolicy, Sleeper, DEFAULT_RETRY_AFTER_CAP,
 };
 
 const NOW_MS: i64 = 1_798_243_200_000;
@@ -61,12 +61,8 @@ async fn retry_after_seconds_is_honored_over_exponential_backoff() {
     let sleeper = FakeSleeper::default();
     let mut rng = FixedRng(u64::MAX);
     let calls = RefCell::new(0u32);
-    let result: Result<&str, ApiError> = with_quota_retry_env(
-        &policy(3),
-        &FakeClock(NOW_MS),
-        &sleeper,
-        &mut rng,
-        || {
+    let result: Result<&str, ApiError> =
+        with_quota_retry_env(&policy(3), &FakeClock(NOW_MS), &sleeper, &mut rng, || {
             let mut calls = calls.borrow_mut();
             *calls += 1;
             async move {
@@ -76,13 +72,15 @@ async fn retry_after_seconds_is_honored_over_exponential_backoff() {
                     Ok("ok")
                 }
             }
-        },
-    )
-    .await;
+        })
+        .await;
 
     assert_eq!(result.expect("quota must recover after Retry-After"), "ok");
     assert_eq!(*calls.borrow(), 2);
-    assert_eq!(*sleeper.sleeps.lock().unwrap(), vec![Duration::from_secs(30)]);
+    assert_eq!(
+        *sleeper.sleeps.lock().unwrap(),
+        vec![Duration::from_secs(30)]
+    );
 }
 
 #[tokio::test]
@@ -98,7 +96,12 @@ async fn retry_after_cap_bounds_server_hint() {
     )
     .await;
 
-    assert_eq!(result.expect_err("attempt cap must surface the error").code(), ApiErrorCode::Quota);
+    assert_eq!(
+        result
+            .expect_err("attempt cap must surface the error")
+            .code(),
+        ApiErrorCode::Quota
+    );
     assert_eq!(
         *sleeper.sleeps.lock().unwrap(),
         vec![Duration::from_secs(60)],
@@ -111,24 +114,25 @@ async fn retry_after_timestamp_absolute_is_converted_with_clock() {
     let sleeper = FakeSleeper::default();
     let mut rng = FixedRng(u64::MAX);
     let calls = RefCell::new(0u32);
-    let result: Result<&str, ApiError> = with_quota_retry_env(
-        &policy(3),
-        &FakeClock(NOW_MS),
-        &sleeper,
-        &mut rng,
-        || {
+    let result: Result<&str, ApiError> =
+        with_quota_retry_env(&policy(3), &FakeClock(NOW_MS), &sleeper, &mut rng, || {
             let mut calls = calls.borrow_mut();
             *calls += 1;
             async move {
                 match *calls {
-                    1 => Err(quota_error(&[("retry_after_at_ms", &(NOW_MS + 20_000).to_string())])),
-                    2 => Err(quota_error(&[("retry_after_at_ms", &(NOW_MS - 5_000).to_string())])),
+                    1 => Err(quota_error(&[(
+                        "retry_after_at_ms",
+                        &(NOW_MS + 20_000).to_string(),
+                    )])),
+                    2 => Err(quota_error(&[(
+                        "retry_after_at_ms",
+                        &(NOW_MS - 5_000).to_string(),
+                    )])),
                     _ => Ok("ok"),
                 }
             }
-        },
-    )
-    .await;
+        })
+        .await;
 
     assert_eq!(result.expect("quota must recover"), "ok");
     assert_eq!(
@@ -157,7 +161,9 @@ async fn seconds_hint_takes_precedence_over_timestamp_hint() {
     .await;
 
     assert_eq!(
-        result.expect_err("attempt cap must surface the error").code(),
+        result
+            .expect_err("attempt cap must surface the error")
+            .code(),
         ApiErrorCode::Quota
     );
     assert_eq!(
@@ -177,13 +183,18 @@ async fn timestamp_hint_is_capped_like_seconds_hint() {
         &sleeper,
         &mut rng,
         || async {
-            Err(quota_error(&[("retry_after_at_ms", &(NOW_MS + 3_600_000).to_string())]))
+            Err(quota_error(&[(
+                "retry_after_at_ms",
+                &(NOW_MS + 3_600_000).to_string(),
+            )]))
         },
     )
     .await;
 
     assert_eq!(
-        result.expect_err("attempt cap must surface the error").code(),
+        result
+            .expect_err("attempt cap must surface the error")
+            .code(),
         ApiErrorCode::Quota
     );
     assert_eq!(
@@ -198,23 +209,23 @@ async fn absent_hint_uses_growing_jittered_backoff() {
     let sleeper = FakeSleeper::default();
     let mut rng = FixedRng(u64::MAX);
     let calls = RefCell::new(0u32);
-    let result: Result<&str, ApiError> = with_quota_retry_env(
-        &policy(4),
-        &FakeClock(NOW_MS),
-        &sleeper,
-        &mut rng,
-        || {
+    let result: Result<&str, ApiError> =
+        with_quota_retry_env(&policy(4), &FakeClock(NOW_MS), &sleeper, &mut rng, || {
             let mut calls = calls.borrow_mut();
             *calls += 1;
             async move {
                 let _ = *calls;
                 Err(quota_error(&[])) as Result<&str, ApiError>
             }
-        },
-    )
-    .await;
+        })
+        .await;
 
-    assert_eq!(result.expect_err("attempt cap must surface the error").code(), ApiErrorCode::Quota);
+    assert_eq!(
+        result
+            .expect_err("attempt cap must surface the error")
+            .code(),
+        ApiErrorCode::Quota
+    );
     assert_eq!(*calls.borrow(), 4);
     let expected: Vec<Duration> = [1_000u64, 2_000, 4_000]
         .into_iter()
@@ -228,23 +239,20 @@ async fn non_quota_error_is_returned_immediately() {
     let sleeper = FakeSleeper::default();
     let mut rng = FixedRng(u64::MAX);
     let calls = RefCell::new(0u32);
-    let result: Result<&str, ApiError> = with_quota_retry_env(
-        &policy(5),
-        &FakeClock(NOW_MS),
-        &sleeper,
-        &mut rng,
-        || {
+    let result: Result<&str, ApiError> =
+        with_quota_retry_env(&policy(5), &FakeClock(NOW_MS), &sleeper, &mut rng, || {
             let mut calls = calls.borrow_mut();
             *calls += 1;
             let mut params = std::collections::BTreeMap::new();
             params.insert("detail".to_owned(), "invalid_grant".to_owned());
             async move { Err(ApiError::new(ApiErrorCode::InvalidGrant, params)) }
-        },
-    )
-    .await;
+        })
+        .await;
 
     assert_eq!(
-        result.expect_err("invalid_grant must surface immediately").code(),
+        result
+            .expect_err("invalid_grant must surface immediately")
+            .code(),
         ApiErrorCode::InvalidGrant
     );
     assert_eq!(*calls.borrow(), 1);
@@ -268,7 +276,12 @@ async fn quota_without_retryable_flag_is_not_retried() {
     )
     .await;
 
-    assert_eq!(result.expect_err("quota without retryable must surface").code(), ApiErrorCode::Quota);
+    assert_eq!(
+        result
+            .expect_err("quota without retryable must surface")
+            .code(),
+        ApiErrorCode::Quota
+    );
     assert!(sleeper.sleeps.lock().unwrap().is_empty());
 }
 
@@ -277,23 +290,21 @@ async fn attempt_cap_bounds_retries_and_returns_last_error() {
     let sleeper = FakeSleeper::default();
     let mut rng = FixedRng(u64::MAX);
     let calls = RefCell::new(0u32);
-    let result: Result<&str, ApiError> = with_quota_retry_env(
-        &policy(3),
-        &FakeClock(NOW_MS),
-        &sleeper,
-        &mut rng,
-        || {
+    let result: Result<&str, ApiError> =
+        with_quota_retry_env(&policy(3), &FakeClock(NOW_MS), &sleeper, &mut rng, || {
             let mut calls = calls.borrow_mut();
             *calls += 1;
             async move {
                 let _ = *calls;
                 Err(quota_error(&[("retry_after_secs", "1")]))
             }
-        },
-    )
-    .await;
+        })
+        .await;
 
-    assert_eq!(result.expect_err("exhausted quota must surface").code(), ApiErrorCode::Quota);
+    assert_eq!(
+        result.expect_err("exhausted quota must surface").code(),
+        ApiErrorCode::Quota
+    );
     assert_eq!(*calls.borrow(), 3);
     assert_eq!(
         *sleeper.sleeps.lock().unwrap(),

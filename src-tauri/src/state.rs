@@ -3,20 +3,20 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rusqlite::Connection;
 use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode};
-use runegale_gmail::api::{GmailApi, MessageFormat, Thread, TokenProvider, token_provider};
-use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
+use runegale_gmail::api::{token_provider, GmailApi, MessageFormat, Thread, TokenProvider};
 use runegale_gmail::client::GmailClient;
 use runegale_gmail::flow::{ConnectFlow, OpenUrlError};
 use runegale_gmail::oauth::{google_client_id, google_client_secret};
-use runegale_gmail::tokens::{TokenError, TokenStore, system_time_ms};
+use runegale_gmail::retry::{with_quota_retry, QuotaRetryPolicy};
+use runegale_gmail::tokens::{system_time_ms, TokenError, TokenStore};
 use runegale_gmail::vault::CredentialManagerVault;
-use runegale_store::{AccountRepo, ThreadRepo, open_db};
+use runegale_store::{open_db, AccountRepo, ThreadRepo};
 use runegale_sync::{
-    AccountStatusEvents, CheckNowEntry, InitialSync, LazyFetchOutcome, PollOutcome, SyncError,
-    SyncPoller, TauriProgressSink, cached_thread_bodies, check_now_all, store_thread_bodies,
+    cached_thread_bodies, check_now_all, store_thread_bodies, AccountStatusEvents, CheckNowEntry,
+    InitialSync, LazyFetchOutcome, PollOutcome, SyncError, SyncPoller, TauriProgressSink,
 };
+use rusqlite::Connection;
 use tauri::AppHandle;
 
 const DB_FILE_NAME: &str = "runegale.sqlite3";
@@ -195,7 +195,10 @@ impl SyncEngine {
                 runtime.block_on(engine.run_account(app, account));
             });
         if spawned.is_err() {
-            self.running.lock().expect("engine running lock").remove(&account_id);
+            self.running
+                .lock()
+                .expect("engine running lock")
+                .remove(&account_id);
             tracing::error!("sync worker thread for account {account_id} could not be spawned");
         }
     }
@@ -209,8 +212,9 @@ impl SyncEngine {
         self.set_status(&account_id, AccountStatus::Syncing).await;
         status.transition(&account_id, AccountStatus::Syncing);
 
-        let mut initial_outcome =
-            self.initial_sync_with_status(&api, &account_id, &sink, &status).await;
+        let mut initial_outcome = self
+            .initial_sync_with_status(&api, &account_id, &sink, &status)
+            .await;
         // A failed initial sync must never reach the poll loop: the mailbox is
         // incomplete and every tick would report UpToDate (#78). Retry is
         // deliberately unbounded: the worker's lifetime is the account's
@@ -227,8 +231,9 @@ impl SyncEngine {
                 "initial sync failed; retrying after backoff"
             );
             tokio::time::sleep(delay).await;
-            initial_outcome =
-                self.initial_sync_with_status(&api, &account_id, &sink, &status).await;
+            initial_outcome = self
+                .initial_sync_with_status(&api, &account_id, &sink, &status)
+                .await;
         }
         if initial_outcome == InitialOutcome::InvalidGrant {
             self.finish(&account_id);
@@ -275,7 +280,8 @@ impl SyncEngine {
                 }
                 Err(error) => {
                     if is_invalid_grant(&error) {
-                        self.set_status(&account_id, AccountStatus::ReauthRequired).await;
+                        self.set_status(&account_id, AccountStatus::ReauthRequired)
+                            .await;
                         status.transition(&account_id, AccountStatus::ReauthRequired);
                         self.finish(&account_id);
                         return;
@@ -297,7 +303,10 @@ impl SyncEngine {
     ) -> InitialOutcome {
         let outcome = {
             let mut conn = self.db.lock().await;
-            match InitialSync::new(api, &mut conn, account_id, sink).run().await {
+            match InitialSync::new(api, &mut conn, account_id, sink)
+                .run()
+                .await
+            {
                 Ok(_) => InitialOutcome::Done,
                 Err(error) if is_invalid_grant(&error) => InitialOutcome::InvalidGrant,
                 Err(error) => {
@@ -416,11 +425,10 @@ impl SyncEngine {
         let conn = self.db.lock().await;
         let mut ordered: Vec<(String, i64)> = Vec::new();
         for id in unique {
-            let summary = ThreadRepo::get(&conn, account_id, id)
-                .map_err(|error| {
-                    tracing::warn!(error = %error, "thread lookup for prefetch order failed");
-                    LazyFetchError::Store
-                })?;
+            let summary = ThreadRepo::get(&conn, account_id, id).map_err(|error| {
+                tracing::warn!(error = %error, "thread lookup for prefetch order failed");
+                LazyFetchError::Store
+            })?;
             if let Some(summary) = summary {
                 ordered.push((id.to_owned(), summary.latest_date_ms));
             }
@@ -450,7 +458,8 @@ impl SyncEngine {
             return Err(LazyFetchError::ReauthRequired);
         }
         let api = self.client_for(&account);
-        self.ensure_thread_bodies(account_id, provider_thread_id, &api).await
+        self.ensure_thread_bodies(account_id, provider_thread_id, &api)
+            .await
     }
 
     async fn ensure_thread_bodies<A: GmailApi>(
@@ -475,7 +484,10 @@ impl SyncEngine {
         api: &A,
         policy: &QuotaRetryPolicy,
     ) -> Result<LazyFetchOutcome, LazyFetchError> {
-        if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id).await? {
+        if let Some(outcome) = self
+            .thread_bodies_cached(account_id, provider_thread_id)
+            .await?
+        {
             return Ok(outcome);
         }
         // The per-thread lock coalesces concurrent opens of the same thread;
@@ -483,7 +495,10 @@ impl SyncEngine {
         // background sync keeps working while a thread is loading.
         let lock = self.thread_fetch_lock(account_id, provider_thread_id);
         let _guard = lock.lock().await;
-        if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id).await? {
+        if let Some(outcome) = self
+            .thread_bodies_cached(account_id, provider_thread_id)
+            .await?
+        {
             return Ok(outcome);
         }
         let thread: Thread = with_quota_retry(policy, || {
@@ -498,9 +513,8 @@ impl SyncEngine {
         {
             return Ok(outcome);
         }
-        let messages =
-            store_thread_bodies(&conn, account_id, provider_thread_id, &thread)
-                .map_err(LazyFetchError::Sync)?;
+        let messages = store_thread_bodies(&conn, account_id, provider_thread_id, &thread)
+            .map_err(LazyFetchError::Sync)?;
         Ok(LazyFetchOutcome::Fetched { messages })
     }
 
@@ -549,7 +563,10 @@ impl SyncEngine {
             .into_iter()
             .filter(|account| account.status != AccountStatus::ReauthRequired)
             .collect();
-        let clients: Vec<GmailClient> = accounts.iter().map(|account| self.client_for(account)).collect();
+        let clients: Vec<GmailClient> = accounts
+            .iter()
+            .map(|account| self.client_for(account))
+            .collect();
         let targets: Vec<(&str, &GmailClient)> = accounts
             .iter()
             .zip(&clients)
@@ -575,7 +592,10 @@ impl SyncEngine {
     }
 
     fn finish(&self, account_id: &str) {
-        self.running.lock().expect("engine running lock").remove(account_id);
+        self.running
+            .lock()
+            .expect("engine running lock")
+            .remove(account_id);
     }
 
     fn client_for(&self, account: &Account) -> GmailClient {
@@ -614,8 +634,12 @@ fn token_error_to_api_error(error: TokenError) -> ApiError {
 }
 
 fn initial_retry_delay(attempt: u32) -> Duration {
-    let factor = 1u32.checked_shl(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
-    INITIAL_RETRY_BASE.saturating_mul(factor).min(INITIAL_RETRY_MAX)
+    let factor = 1u32
+        .checked_shl(attempt.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    INITIAL_RETRY_BASE
+        .saturating_mul(factor)
+        .min(INITIAL_RETRY_MAX)
 }
 
 fn is_invalid_grant(error: &SyncError) -> bool {
@@ -739,7 +763,7 @@ impl std::error::Error for LazyFetchError {
 mod tests {
     use super::*;
     use runegale_domain::Provider;
-    use runegale_gmail::api::{HistoryPage, Label, MessagePage, Message, Profile, ThreadPage};
+    use runegale_gmail::api::{HistoryPage, Label, Message, MessagePage, Profile, ThreadPage};
     use runegale_store::{ThreadRecord, ThreadRepo};
 
     fn api_error(code: ApiErrorCode) -> SyncError {
@@ -748,9 +772,18 @@ mod tests {
 
     #[test]
     fn lazy_fetch_error_code_maps_sync_errors_to_ipc_strings() {
-        assert_eq!(LazyFetchError::Sync(api_error(ApiErrorCode::InvalidGrant)).code(), "reauth_required");
-        assert_eq!(LazyFetchError::Sync(api_error(ApiErrorCode::Quota)).code(), "quota");
-        assert_eq!(LazyFetchError::Sync(api_error(ApiErrorCode::Network)).code(), "sync");
+        assert_eq!(
+            LazyFetchError::Sync(api_error(ApiErrorCode::InvalidGrant)).code(),
+            "reauth_required"
+        );
+        assert_eq!(
+            LazyFetchError::Sync(api_error(ApiErrorCode::Quota)).code(),
+            "quota"
+        );
+        assert_eq!(
+            LazyFetchError::Sync(api_error(ApiErrorCode::Network)).code(),
+            "sync"
+        );
         assert_eq!(
             LazyFetchError::Sync(SyncError::Store(runegale_store::StoreError::InvalidValue(
                 "bad".to_owned()
@@ -790,16 +823,16 @@ mod tests {
             unreachable!("thread list is not used")
         }
 
-        async fn get_thread(
-            &self,
-            id: &str,
-            _format: MessageFormat,
-        ) -> Result<Thread, ApiError> {
+        async fn get_thread(&self, id: &str, _format: MessageFormat) -> Result<Thread, ApiError> {
             *self.calls.lock().expect("calls lock") += 1;
             // Long enough that a concurrent open reaches the coalescing
             // lock while the first fetch is still in flight.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            Ok(Thread { id: (*id).to_owned(), history_id: None, messages: vec![] })
+            Ok(Thread {
+                id: (*id).to_owned(),
+                history_id: None,
+                messages: vec![],
+            })
         }
 
         async fn list_messages(
@@ -865,8 +898,10 @@ mod tests {
             engine.ensure_thread_bodies("acct-1", "thr-1", &fake),
         );
         let outcomes = [first.expect("first open"), second.expect("second open")];
-        let fetched =
-            outcomes.iter().filter(|o| matches!(o, LazyFetchOutcome::Fetched { .. })).count();
+        let fetched = outcomes
+            .iter()
+            .filter(|o| matches!(o, LazyFetchOutcome::Fetched { .. }))
+            .count();
         assert_eq!(fetched, 1, "concurrent opens must coalesce into one fetch");
         assert_eq!(*fake.calls.lock().expect("calls lock"), 1);
     }
@@ -916,7 +951,11 @@ mod tests {
             let scripted = self.script.lock().expect("script lock").pop_front();
             match scripted {
                 Some(result) => result,
-                None => Ok(Thread { id: (*id).to_owned(), history_id: None, messages: vec![] }),
+                None => Ok(Thread {
+                    id: (*id).to_owned(),
+                    history_id: None,
+                    messages: vec![],
+                }),
             }
         }
 
@@ -978,9 +1017,7 @@ mod tests {
     }
 
     fn thread_ids(range: std::ops::Range<usize>) -> Vec<String> {
-        range
-            .map(|index| format!("thr-{index}"))
-            .collect()
+        range.map(|index| format!("thr-{index}")).collect()
     }
 
     #[tokio::test]
@@ -1084,7 +1121,11 @@ mod tests {
             report.error.as_ref().map(|error| error.code()),
             Some("quota")
         );
-        assert_eq!(fake.call_ids(), vec!["thr-3"], "batch must abort after quota");
+        assert_eq!(
+            fake.call_ids(),
+            vec!["thr-3"],
+            "batch must abort after quota"
+        );
     }
 
     #[tokio::test]
@@ -1095,8 +1136,16 @@ mod tests {
         seed_prefetch_account(&engine, 4).await;
         let fake = PrefetchFakeApi::default();
         // The first two fetches succeed; the scripted quota error aborts the third.
-        fake.queue(Ok(Thread { id: "thr-3".to_owned(), history_id: None, messages: vec![] }));
-        fake.queue(Ok(Thread { id: "thr-2".to_owned(), history_id: None, messages: vec![] }));
+        fake.queue(Ok(Thread {
+            id: "thr-3".to_owned(),
+            history_id: None,
+            messages: vec![],
+        }));
+        fake.queue(Ok(Thread {
+            id: "thr-2".to_owned(),
+            history_id: None,
+            messages: vec![],
+        }));
         fake.queue(Err(quota_api_error()));
         let policy = QuotaRetryPolicy {
             max_attempts: 1,
@@ -1115,8 +1164,15 @@ mod tests {
             vec!["thr-3", "thr-2"],
             "entries collected before the abort must survive into the report"
         );
-        assert_eq!(report.error.as_ref().map(|error| error.code()), Some("quota"));
-        assert_eq!(fake.call_ids(), vec!["thr-3", "thr-2", "thr-1"], "batch must abort after quota");
+        assert_eq!(
+            report.error.as_ref().map(|error| error.code()),
+            Some("quota")
+        );
+        assert_eq!(
+            fake.call_ids(),
+            vec!["thr-3", "thr-2", "thr-1"],
+            "batch must abort after quota"
+        );
     }
 
     #[tokio::test]
@@ -1128,8 +1184,11 @@ mod tests {
         {
             let conn = engine.db.lock().await;
             // A non-integer marker value makes the cached-check read fail for thr-1.
-            conn.execute("UPDATE threads SET bodies_empty = 'corrupt' WHERE id = 'acct-1:thr-1'", [])
-                .expect("corrupt marker");
+            conn.execute(
+                "UPDATE threads SET bodies_empty = 'corrupt' WHERE id = 'acct-1:thr-1'",
+                [],
+            )
+            .expect("corrupt marker");
         }
         let fake = PrefetchFakeApi::default();
         let report = engine
@@ -1150,8 +1209,15 @@ mod tests {
             vec!["thr-3", "thr-2"],
             "entries collected before a store error must survive into the report"
         );
-        assert_eq!(report.error.as_ref().map(|error| error.code()), Some("store"));
-        assert_eq!(fake.call_ids(), vec!["thr-3", "thr-2"], "batch must abort on store error");
+        assert_eq!(
+            report.error.as_ref().map(|error| error.code()),
+            Some("store")
+        );
+        assert_eq!(
+            fake.call_ids(),
+            vec!["thr-3", "thr-2"],
+            "batch must abort on store error"
+        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use runegale_store::{migrations, open_db, PageCursor, ThreadRepo};
 use rusqlite::{params, Connection};
-use runegale_store::{PageCursor, ThreadRepo, migrations, open_db};
 
 struct TempDb {
     #[expect(dead_code, reason = "owns the TempDir for the test's lifetime")]
@@ -159,7 +159,10 @@ fn fts_triggers_keep_index_in_sync() {
             |row| row.get(0),
         )
         .expect("fts match");
-    assert_eq!(stale, 0, "old token must be removed by AFTER UPDATE trigger");
+    assert_eq!(
+        stale, 0,
+        "old token must be removed by AFTER UPDATE trigger"
+    );
     let fresh: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'panic'",
@@ -208,7 +211,10 @@ fn message_parts_fts_indexes_bodies_and_tracks_changes() {
             |row| row.get(0),
         )
         .expect("fts match");
-    assert_eq!(stale, 0, "old body tokens must be removed by the UPDATE trigger");
+    assert_eq!(
+        stale, 0,
+        "old body tokens must be removed by the UPDATE trigger"
+    );
 
     conn.execute("DELETE FROM message_parts WHERE id = 'part-1'", [])
         .expect("delete part");
@@ -312,7 +318,11 @@ fn migration_0004_backfills_unique_sync_orders_for_upgraded_installs() {
         .expect("prepare");
     let orders: Vec<(String, String, i64)> = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .expect("query orders")
         .map(|row| row.expect("order row"))
@@ -332,8 +342,7 @@ fn migration_0004_backfills_unique_sync_orders_for_upgraded_installs() {
     let mut seen = Vec::new();
     let mut cursor = None;
     loop {
-        let page = ThreadRepo::list_items(&conn, "acc-1", None, 1, cursor.as_ref())
-            .expect("page");
+        let page = ThreadRepo::list_items(&conn, "acc-1", None, 1, cursor.as_ref()).expect("page");
         if page.is_empty() {
             break;
         }
@@ -363,8 +372,11 @@ fn migration_0004_backfill_stays_linear_at_scale() {
             break;
         }
         conn.execute_batch(sql).expect("apply earlier migration");
-        conn.execute("INSERT INTO schema_migrations (name) VALUES (?1)", params![name])
-            .expect("record migration");
+        conn.execute(
+            "INSERT INTO schema_migrations (name) VALUES (?1)",
+            params![name],
+        )
+        .expect("record migration");
     }
     conn.execute(
         "INSERT INTO accounts (id, provider, email, display_name, status)

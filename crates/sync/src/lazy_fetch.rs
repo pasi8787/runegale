@@ -1,9 +1,9 @@
-use rusqlite::{params, Connection};
 use runegale_gmail::api::{GmailApi, MessageFormat, Thread};
-use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
+use runegale_gmail::retry::{with_quota_retry, QuotaRetryPolicy};
 use runegale_store::StoreError;
+use rusqlite::{params, Connection};
 
-use crate::initial::{MessageStoreOutcome, SyncError, store_message};
+use crate::initial::{store_message, MessageStoreOutcome, SyncError};
 
 /// Result of ensuring a thread's bodies are cached (ADR 0009 step 3, #77).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,16 +42,18 @@ impl<'a, A: GmailApi> LazyBodyFetch<'a, A> {
         &mut self,
         provider_thread_id: &str,
     ) -> Result<LazyFetchOutcome, SyncError> {
-        if let Some(messages) = cached_thread_bodies(self.conn, self.account_id, provider_thread_id)? {
+        if let Some(messages) =
+            cached_thread_bodies(self.conn, self.account_id, provider_thread_id)?
+        {
             return Ok(LazyFetchOutcome::Cached { messages });
         }
         let policy = self.policy.clone();
         let thread: Thread = with_quota_retry(&policy, || {
-            self.api
-                .get_thread(provider_thread_id, MessageFormat::Full)
+            self.api.get_thread(provider_thread_id, MessageFormat::Full)
         })
         .await?;
-        let messages = store_thread_bodies(self.conn, self.account_id, provider_thread_id, &thread)?;
+        let messages =
+            store_thread_bodies(self.conn, self.account_id, provider_thread_id, &thread)?;
         Ok(LazyFetchOutcome::Fetched { messages })
     }
 }

@@ -1,8 +1,8 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use encoding_rs::Encoding;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -12,7 +12,7 @@ use runegale_gmail::api::{
     GmailApi, Message, MessageFormat, MessageHeader, MessagePart, Thread, ThreadPage,
     DEFAULT_PAGE_SIZE,
 };
-use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
+use runegale_gmail::retry::{with_quota_retry, QuotaRetryPolicy};
 use runegale_store::{
     LabelRecord, LabelRepo, MessageRecord, MessageRepo, ParseStatus, PartRecord, PartRepo,
     RawState, StoreError, SyncStateRepo, ThreadRecord, ThreadRepo,
@@ -131,7 +131,10 @@ impl<'de> Deserialize<'de> for Stage {
             "b" => Ok(Stage::B),
             "c" => Ok(Stage::C),
             "done" => Ok(Stage::Done),
-            other => Err(serde::de::Error::unknown_variant(other, &["a", "b", "c", "done"])),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["a", "b", "c", "done"],
+            )),
         }
     }
 }
@@ -429,13 +432,14 @@ async fn run_phase_b<A: GmailApi>(
     // Resume safety: sync_order of already-persisted rows survives the
     // upsert conflict, so a resumed run must continue numbering after them
     // instead of re-issuing 0..n.
-    let mut indexed_total: u64 = conn.query_row(
-        "SELECT COUNT(*) FROM threads WHERE account_id = ?1",
-        params![account_id],
-        |row| row.get::<_, i64>(0),
-    )?
-    .try_into()
-    .map_err(|_| SyncError::Protocol("thread count overflowed u64"))?;
+    let mut indexed_total: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM threads WHERE account_id = ?1",
+            params![account_id],
+            |row| row.get::<_, i64>(0),
+        )?
+        .try_into()
+        .map_err(|_| SyncError::Protocol("thread count overflowed u64"))?;
     loop {
         let page: ThreadPage = api
             .list_threads(query, cursor.page_token.as_deref(), page_size)
@@ -643,7 +647,9 @@ pub(crate) fn store_message_metadata(
         .map(|p| p.headers.clone())
         .unwrap_or_default();
     let subject = find_header(&headers, "Subject").unwrap_or_default();
-    let senders = find_header(&headers, "From").map(|v| vec![v]).unwrap_or_default();
+    let senders = find_header(&headers, "From")
+        .map(|v| vec![v])
+        .unwrap_or_default();
     let date_ms = message
         .internal_date
         .as_deref()
@@ -709,7 +715,9 @@ pub(crate) fn store_message(
         .map(|p| p.headers.clone())
         .unwrap_or_default();
     let subject = find_header(&headers, "Subject").unwrap_or_default();
-    let senders = find_header(&headers, "From").map(|v| vec![v]).unwrap_or_default();
+    let senders = find_header(&headers, "From")
+        .map(|v| vec![v])
+        .unwrap_or_default();
     let date_ms = message
         .internal_date
         .as_deref()
@@ -862,21 +870,20 @@ impl MimeBuilder {
         depth: usize,
     ) -> Result<(), MalformedMessage> {
         let is_container = !part.parts.is_empty();
-        let mime = part
-            .mime_type
-            .clone()
-            .unwrap_or_else(|| {
-                if is_container {
-                    "multipart/mixed".to_string()
-                } else {
-                    "text/plain".to_string()
-                }
-            });
+        let mime = part.mime_type.clone().unwrap_or_else(|| {
+            if is_container {
+                "multipart/mixed".to_string()
+            } else {
+                "text/plain".to_string()
+            }
+        });
 
         if is_container {
             self.boundary_seq += 1;
             let boundary = format!("----=_Part_{}_{}", self.boundary_seq, depth);
-            out.push_str(&format!("Content-Type: {mime}; boundary=\"{boundary}\"\n\n"));
+            out.push_str(&format!(
+                "Content-Type: {mime}; boundary=\"{boundary}\"\n\n"
+            ));
             for (i, child) in part.parts.iter().enumerate() {
                 if i > 0 {
                     out.push('\n');
@@ -889,8 +896,9 @@ impl MimeBuilder {
             out.push_str(&format!("Content-Type: {mime}\n"));
             if is_attachment_part(part) {
                 match &part.filename {
-                    Some(fname) => out
-                        .push_str(&format!("Content-Disposition: attachment; filename=\"{fname}\"\n")),
+                    Some(fname) => out.push_str(&format!(
+                        "Content-Disposition: attachment; filename=\"{fname}\"\n"
+                    )),
                     None => out.push_str("Content-Disposition: attachment\n"),
                 }
                 out.push('\n');
@@ -910,7 +918,9 @@ impl MimeBuilder {
                     .unwrap_or("");
                 let bytes = decode_base64_body(data).ok_or(MalformedMessage)?;
                 let (decoded, transfer_encoding) = decode_inline_body(&bytes, part)?;
-                out.push_str(&format!("Content-Transfer-Encoding: {transfer_encoding}\n\n"));
+                out.push_str(&format!(
+                    "Content-Transfer-Encoding: {transfer_encoding}\n\n"
+                ));
                 out.push_str(&decoded);
                 out.push('\n');
                 self.parts.push(DecodedPart {

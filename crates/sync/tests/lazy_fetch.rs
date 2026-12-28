@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::Connection;
 
 use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode, Provider};
@@ -18,8 +18,8 @@ use runegale_gmail::api::{
 };
 use runegale_gmail::retry::QuotaRetryPolicy;
 use runegale_store::{
-    AccountRepo, MessageRepo, MessageRecord, ParseStatus, RawState, ThreadRepo, ThreadRecord,
-    open_db,
+    open_db, AccountRepo, MessageRecord, MessageRepo, ParseStatus, RawState, ThreadRecord,
+    ThreadRepo,
 };
 use runegale_sync::{LazyBodyFetch, LazyFetchOutcome, SyncError};
 
@@ -159,7 +159,10 @@ fn setup() -> TempDb {
 }
 
 fn header(name: &str, value: &str) -> MessageHeader {
-    MessageHeader { name: (*name).to_owned(), value: (*value).to_owned() }
+    MessageHeader {
+        name: (*name).to_owned(),
+        value: (*value).to_owned(),
+    }
 }
 
 fn text_part(headers: Vec<MessageHeader>, mime: &str, text: &str) -> MessagePart {
@@ -185,12 +188,20 @@ fn payload_msg(id: &str, subject: &str, text: &str) -> Message {
         history_id: None,
         label_ids: vec![],
         internal_date: Some("1700000000000".to_owned()),
-        payload: Some(text_part(vec![header("Subject", subject)], "text/plain", text)),
+        payload: Some(text_part(
+            vec![header("Subject", subject)],
+            "text/plain",
+            text,
+        )),
     }
 }
 
 fn thread_with(id: &str, messages: Vec<Message>) -> Thread {
-    Thread { id: (*id).to_owned(), history_id: None, messages }
+    Thread {
+        id: (*id).to_owned(),
+        history_id: None,
+        messages,
+    }
 }
 
 fn malformed_msg(id: &str) -> Message {
@@ -298,10 +309,14 @@ async fn fully_cached_thread_costs_zero_network_calls() {
     seed_cached_message(&db.conn, "msg-2", RawState::Stored);
     let fake = FakeGmailApi::default();
 
-    let outcome =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    let outcome = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
 
-    assert_eq!(outcome.expect("cached outcome"), LazyFetchOutcome::Cached { messages: 2 });
+    assert_eq!(
+        outcome.expect("cached outcome"),
+        LazyFetchOutcome::Cached { messages: 2 }
+    );
     assert_eq!(fake.get_thread_call_count(), 0);
 }
 
@@ -312,13 +327,20 @@ async fn uncached_thread_fetches_once_and_persists_bodies() {
     let fake = FakeGmailApi::default();
     fake.with_thread(thread_with(
         THREAD_ID,
-        vec![payload_msg("msg-1", "First", "hello"), payload_msg("msg-2", "Second", "world")],
+        vec![
+            payload_msg("msg-1", "First", "hello"),
+            payload_msg("msg-2", "Second", "world"),
+        ],
     ));
 
-    let outcome =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    let outcome = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
 
-    assert_eq!(outcome.expect("fetch outcome"), LazyFetchOutcome::Fetched { messages: 2 });
+    assert_eq!(
+        outcome.expect("fetch outcome"),
+        LazyFetchOutcome::Fetched { messages: 2 }
+    );
     assert_eq!(fake.get_thread_call_count(), 1);
     assert_eq!(raw_state(&db.conn, "msg-1"), "stored");
     assert_eq!(raw_state(&db.conn, "msg-2"), "stored");
@@ -333,16 +355,27 @@ async fn second_open_is_a_cache_hit() {
     let fake = FakeGmailApi::default();
     fake.with_thread(thread_with(
         THREAD_ID,
-        vec![payload_msg("msg-1", "First", "hello"), payload_msg("msg-2", "Second", "world")],
+        vec![
+            payload_msg("msg-1", "First", "hello"),
+            payload_msg("msg-2", "Second", "world"),
+        ],
     ));
 
-    let first =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(first.expect("first open"), LazyFetchOutcome::Fetched { messages: 2 });
+    let first = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        first.expect("first open"),
+        LazyFetchOutcome::Fetched { messages: 2 }
+    );
 
-    let second =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(second.expect("second open"), LazyFetchOutcome::Cached { messages: 2 });
+    let second = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        second.expect("second open"),
+        LazyFetchOutcome::Cached { messages: 2 }
+    );
     assert_eq!(fake.get_thread_call_count(), 1);
 }
 
@@ -355,19 +388,30 @@ async fn partially_cached_thread_refetches_and_completes() {
     let fake = FakeGmailApi::default();
     fake.with_thread(thread_with(
         THREAD_ID,
-        vec![payload_msg("msg-1", "First", "hello"), payload_msg("msg-2", "Second", "world")],
+        vec![
+            payload_msg("msg-1", "First", "hello"),
+            payload_msg("msg-2", "Second", "world"),
+        ],
     ));
 
-    let outcome =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    let outcome = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
 
-    assert_eq!(outcome.expect("fetch outcome"), LazyFetchOutcome::Fetched { messages: 2 });
+    assert_eq!(
+        outcome.expect("fetch outcome"),
+        LazyFetchOutcome::Fetched { messages: 2 }
+    );
     assert_eq!(fake.get_thread_call_count(), 1);
     assert_eq!(raw_state(&db.conn, "msg-2"), "stored");
 
-    let cached =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(cached.expect("cached outcome"), LazyFetchOutcome::Cached { messages: 2 });
+    let cached = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        cached.expect("cached outcome"),
+        LazyFetchOutcome::Cached { messages: 2 }
+    );
     assert_eq!(fake.get_thread_call_count(), 1);
 }
 
@@ -398,14 +442,22 @@ async fn malformed_only_thread_is_terminal_after_first_fetch() {
     let fake = FakeGmailApi::default();
     fake.with_thread(thread_with(THREAD_ID, vec![malformed_msg("msg-bad")]));
 
-    let first =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(first.expect("first open"), LazyFetchOutcome::Fetched { messages: 1 });
+    let first = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        first.expect("first open"),
+        LazyFetchOutcome::Fetched { messages: 1 }
+    );
     assert_eq!(raw_state(&db.conn, "msg-bad"), "no_body");
 
-    let second =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(second.expect("second open"), LazyFetchOutcome::Cached { messages: 1 });
+    let second = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        second.expect("second open"),
+        LazyFetchOutcome::Cached { messages: 1 }
+    );
     assert_eq!(fake.get_thread_call_count(), 1);
 }
 
@@ -416,14 +468,22 @@ async fn payload_less_message_is_terminal_after_first_fetch() {
     let fake = FakeGmailApi::default();
     fake.with_thread(thread_with(THREAD_ID, vec![payload_less_msg("msg-empty")]));
 
-    let first =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(first.expect("first open"), LazyFetchOutcome::Fetched { messages: 1 });
+    let first = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        first.expect("first open"),
+        LazyFetchOutcome::Fetched { messages: 1 }
+    );
     assert_eq!(raw_state(&db.conn, "msg-empty"), "no_body");
 
-    let second =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(second.expect("second open"), LazyFetchOutcome::Cached { messages: 1 });
+    let second = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        second.expect("second open"),
+        LazyFetchOutcome::Cached { messages: 1 }
+    );
     assert_eq!(fake.get_thread_call_count(), 1);
 }
 
@@ -434,13 +494,21 @@ async fn empty_thread_is_terminal_after_first_fetch() {
     let fake = FakeGmailApi::default();
     fake.with_thread(thread_with(THREAD_ID, vec![]));
 
-    let first =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(first.expect("first open"), LazyFetchOutcome::Fetched { messages: 0 });
+    let first = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        first.expect("first open"),
+        LazyFetchOutcome::Fetched { messages: 0 }
+    );
 
-    let second =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
-    assert_eq!(second.expect("second open"), LazyFetchOutcome::Cached { messages: 0 });
+    let second = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
+    assert_eq!(
+        second.expect("second open"),
+        LazyFetchOutcome::Cached { messages: 0 }
+    );
     assert_eq!(fake.get_thread_call_count(), 1);
 }
 
@@ -451,8 +519,9 @@ async fn empty_fetch_of_unindexed_thread_surfaces_store_error() {
     let fake = FakeGmailApi::default();
     fake.with_thread(thread_with(THREAD_ID, vec![]));
 
-    let outcome =
-        LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID).ensure_thread_bodies(THREAD_ID).await;
+    let outcome = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
+        .ensure_thread_bodies(THREAD_ID)
+        .await;
 
     match outcome {
         Err(SyncError::Store(_)) => {}
@@ -467,7 +536,10 @@ async fn empty_fetch_of_unindexed_thread_surfaces_store_error() {
             |row| row.get(0),
         )
         .expect("count markers");
-    assert_eq!(markers, 0, "no marker row may claim the unindexed thread is resolved");
+    assert_eq!(
+        markers, 0,
+        "no marker row may claim the unindexed thread is resolved"
+    );
 }
 
 #[tokio::test]
@@ -476,14 +548,20 @@ async fn quota_error_then_success_retries_and_persists() {
     seed_thread(&db.conn);
     let fake = FakeGmailApi::default();
     fake.queue_thread(Err(retryable_quota_error()));
-    fake.with_thread(thread_with(THREAD_ID, vec![payload_msg("msg-1", "First", "hello")]));
+    fake.with_thread(thread_with(
+        THREAD_ID,
+        vec![payload_msg("msg-1", "First", "hello")],
+    ));
 
     let outcome = LazyBodyFetch::new(&fake, &mut db.conn, ACCOUNT_ID)
         .with_policy(fast_policy(3))
         .ensure_thread_bodies(THREAD_ID)
         .await;
 
-    assert_eq!(outcome.expect("retry outcome"), LazyFetchOutcome::Fetched { messages: 1 });
+    assert_eq!(
+        outcome.expect("retry outcome"),
+        LazyFetchOutcome::Fetched { messages: 1 }
+    );
     assert_eq!(fake.get_thread_call_count(), 2);
     assert_eq!(raw_state(&db.conn, "msg-1"), "stored");
 }

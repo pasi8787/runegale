@@ -21,14 +21,16 @@ fn fake_emitter() -> (EventEmit, std::sync::Arc<Mutex<Recorder>>) {
     let recorder = std::sync::Arc::new(Mutex::new(Recorder::default()));
     let sink_recorder = recorder.clone();
     let emit: EventEmit = std::sync::Arc::new(move |event: &str, payload: serde_json::Value| {
-        sink_recorder.lock().unwrap().events.push((event.to_owned(), payload));
+        sink_recorder
+            .lock()
+            .unwrap()
+            .events
+            .push((event.to_owned(), payload));
     });
     (emit, recorder)
 }
 
-fn recorded(
-    recorder: &std::sync::Arc<Mutex<Recorder>>,
-) -> Vec<(String, serde_json::Value)> {
+fn recorded(recorder: &std::sync::Arc<Mutex<Recorder>>) -> Vec<(String, serde_json::Value)> {
     std::mem::take(&mut recorder.lock().unwrap().events)
 }
 

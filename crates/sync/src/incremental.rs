@@ -10,13 +10,13 @@ use runegale_gmail::api::{
     MessageFormat, Thread,
 };
 use runegale_gmail::backoff::{self, Rng};
-use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
+use runegale_gmail::retry::{with_quota_retry, QuotaRetryPolicy};
 use runegale_store::{
-    AccountRepo, LabelRecord, LabelRepo, MessageLabelRepo, SyncStateRepo, ThreadRepo,
-    delete_and_resync,
+    delete_and_resync, AccountRepo, LabelRecord, LabelRepo, MessageLabelRepo, SyncStateRepo,
+    ThreadRepo,
 };
 
-use crate::initial::{InitialCursor, MessageStoreOutcome, SyncError, store_message, thread_record};
+use crate::initial::{store_message, thread_record, InitialCursor, MessageStoreOutcome, SyncError};
 
 pub const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 pub const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -29,11 +29,21 @@ const PERSISTENT_FAILURE_RESYNC_THRESHOLD: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollOutcome {
-    Applied { history_id: String, records_applied: u64 },
+    Applied {
+        history_id: String,
+        records_applied: u64,
+    },
     UpToDate,
-    NotDue { next_poll_at_ms: i64 },
-    BackingOff { until_ms: i64 },
-    BackedOff { backoff_until_ms: i64, delay_ms: u64 },
+    NotDue {
+        next_poll_at_ms: i64,
+    },
+    BackingOff {
+        until_ms: i64,
+    },
+    BackedOff {
+        backoff_until_ms: i64,
+        delay_ms: u64,
+    },
     NeedsInitialSync,
     ResyncRequested,
 }
@@ -102,7 +112,10 @@ struct PreparedRecord {
 enum FetchOutcome {
     Pages(Vec<PreparedRecord>, String),
     Resync,
-    BackedOff { backoff_until_ms: i64, delay_ms: u64 },
+    BackedOff {
+        backoff_until_ms: i64,
+        delay_ms: u64,
+    },
 }
 
 pub struct IncrementalSync<'a, A: GmailApi> {
@@ -162,14 +175,19 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             return Ok(PollOutcome::NeedsInitialSync);
         }
 
-        let (records, new_history_id) =
-            match self.fetch_history(&start_history_id, now_ms).await? {
-                FetchOutcome::Pages(records, new_history_id) => (records, new_history_id),
-                FetchOutcome::Resync => return Ok(PollOutcome::ResyncRequested),
-                FetchOutcome::BackedOff { backoff_until_ms, delay_ms } => {
-                    return Ok(PollOutcome::BackedOff { backoff_until_ms, delay_ms });
-                }
-            };
+        let (records, new_history_id) = match self.fetch_history(&start_history_id, now_ms).await? {
+            FetchOutcome::Pages(records, new_history_id) => (records, new_history_id),
+            FetchOutcome::Resync => return Ok(PollOutcome::ResyncRequested),
+            FetchOutcome::BackedOff {
+                backoff_until_ms,
+                delay_ms,
+            } => {
+                return Ok(PollOutcome::BackedOff {
+                    backoff_until_ms,
+                    delay_ms,
+                });
+            }
+        };
 
         let records_applied = records.len() as u64;
         let tx = self.conn.transaction()?;
@@ -204,19 +222,12 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
         }
     }
 
-    async fn fetch_history(
-        &mut self,
-        start: &str,
-        now_ms: i64,
-    ) -> Result<FetchOutcome, SyncError> {
+    async fn fetch_history(&mut self, start: &str, now_ms: i64) -> Result<FetchOutcome, SyncError> {
         let mut records: Vec<HistoryRecord> = Vec::new();
         let mut page_token: Option<String> = None;
         let mut new_history_id: Option<String> = None;
         loop {
-            let page: HistoryPage = match self
-                .api
-                .list_history(start, page_token.as_deref())
-                .await
+            let page: HistoryPage = match self.api.list_history(start, page_token.as_deref()).await
             {
                 Ok(page) => page,
                 Err(error) => return self.handle_api_error(error, now_ms),
@@ -231,8 +242,9 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             }
         }
         let last_record_id = records.last().map(|record| record.id.clone());
-        let new_history_id =
-            new_history_id.or(last_record_id).unwrap_or_else(|| start.to_owned());
+        let new_history_id = new_history_id
+            .or(last_record_id)
+            .unwrap_or_else(|| start.to_owned());
 
         let mut prepared = Vec::with_capacity(records.len());
         let quota_policy = QuotaRetryPolicy::default();
@@ -347,7 +359,10 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             "incremental poll backed off after api error"
         );
         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-        Ok(FetchOutcome::BackedOff { backoff_until_ms, delay_ms })
+        Ok(FetchOutcome::BackedOff {
+            backoff_until_ms,
+            delay_ms,
+        })
     }
 
     fn next_delay(&mut self, attempts: u32) -> Duration {
@@ -462,7 +477,11 @@ fn refresh_thread(
     Ok(())
 }
 
-fn delete_message(conn: &Connection, account_id: &str, provider_message_id: &str) -> Result<(), SyncError> {
+fn delete_message(
+    conn: &Connection,
+    account_id: &str,
+    provider_message_id: &str,
+) -> Result<(), SyncError> {
     let thread_row_id: Option<String> = conn
         .query_row(
             "SELECT thread_id FROM messages WHERE account_id = ?1 AND provider_message_id = ?2",
@@ -500,7 +519,11 @@ fn delete_message(conn: &Connection, account_id: &str, provider_message_id: &str
     Ok(())
 }
 
-fn ensure_label(conn: &Connection, account_id: &str, provider_label_id: &str) -> Result<(), SyncError> {
+fn ensure_label(
+    conn: &Connection,
+    account_id: &str,
+    provider_label_id: &str,
+) -> Result<(), SyncError> {
     if LabelRepo::get_by_provider_id(conn, account_id, provider_label_id)?.is_none() {
         LabelRepo::upsert(
             conn,
@@ -523,7 +546,7 @@ fn label_row_id(account_id: &str, provider_label_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use runegale_domain::{Account, AccountStatus, Provider};
-    use runegale_store::{AccountRepo, SyncStateRepo, open_db};
+    use runegale_store::{open_db, AccountRepo, SyncStateRepo};
 
     use super::{incremental_progress_json, load_progress};
 

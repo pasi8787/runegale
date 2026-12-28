@@ -4,17 +4,17 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{MemoryVault, StubTokenServer, token_json};
-use rusqlite::Connection;
+use common::{token_json, MemoryVault, StubTokenServer};
 use runegale_domain::{Account, AccountStatus, ApiError, ApiErrorCode, Provider};
 use runegale_gmail::api::{
-    GmailApi, HistoryPage, Label, Message, MessageFormat, MessagePage, Profile, Thread,
-    ThreadPage, TokenProvider,
+    GmailApi, HistoryPage, Label, Message, MessageFormat, MessagePage, Profile, Thread, ThreadPage,
+    TokenProvider,
 };
 use runegale_gmail::flow::{ApiFactory, ConnectFlow, OpenUrl, OpenUrlError};
-use runegale_gmail::tokens::{Clock, system_time_ms};
+use runegale_gmail::tokens::{system_time_ms, Clock};
 use runegale_gmail::vault::{StoredToken, TokenVault};
-use runegale_store::{AccountRepo, open_db};
+use runegale_store::{open_db, AccountRepo};
+use rusqlite::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct TempDb {
@@ -139,9 +139,8 @@ async fn hit_loopback(port: u16, query: &str) -> String {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect to loopback listener");
-    let request = format!(
-        "GET /?{query} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET /?{query} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .await
@@ -222,9 +221,7 @@ async fn add_flow_persists_account_and_vault_entry_and_returns_no_tokens() {
     assert!(auth_url.contains("code_challenge_method=S256"));
     assert!(auth_url.contains("access_type=offline"));
     assert!(auth_url.contains("prompt=consent"));
-    assert!(auth_url.contains(&format!(
-        "redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}"
-    )));
+    assert!(auth_url.contains(&format!("redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}")));
 
     // The account row exists and the returned value carries no token material.
     let stored = AccountRepo::get(&db.conn.lock().expect("db lock"), &account.id)
@@ -527,9 +524,8 @@ async fn browser_open_failure_surfaces_immediately() {
     let db = TempDb::new();
     let vault = MemoryVault::default();
     let server = StubTokenServer::start(vec![]).await;
-    let open_url: OpenUrl = Arc::new(|_url: &str| {
-        Err(OpenUrlError::new("no default browser registered"))
-    });
+    let open_url: OpenUrl =
+        Arc::new(|_url: &str| Err(OpenUrlError::new("no default browser registered")));
     let flow = ConnectFlow::new(
         "test-client-id",
         "test-client-secret",

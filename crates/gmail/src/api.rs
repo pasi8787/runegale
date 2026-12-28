@@ -9,8 +9,7 @@ use serde::Deserialize;
 /// Default page size for list endpoints; Gmail accepts `maxResults` up to 500.
 pub const DEFAULT_PAGE_SIZE: u32 = 100;
 
-pub type BoxTokenFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<String, ApiError>> + Send + 'a>>;
+pub type BoxTokenFuture<'a> = Pin<Box<dyn Future<Output = Result<String, ApiError>> + Send + 'a>>;
 
 /// Supplies the in-memory access token for API calls; exchange/refresh policy
 /// belongs to the #57 token module, never to this trait.

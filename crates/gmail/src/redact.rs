@@ -194,11 +194,9 @@ impl<S: Subscriber> Subscriber for RedactingSubscriber<S> {
             .fields
             .iter()
             .any(|(_, name, _)| is_sensitive_key(name));
-        let scrubs = collector.fields.iter().any(|(_, _, value)| {
-            match value {
-                Collected::Str(value) | Collected::Debug(value) => needs_scrubbing(value),
-                _ => false,
-            }
+        let scrubs = collector.fields.iter().any(|(_, _, value)| match value {
+            Collected::Str(value) | Collected::Debug(value) => needs_scrubbing(value),
+            _ => false,
         });
         if !redacts && !scrubs {
             return self.inner.new_span(span);
