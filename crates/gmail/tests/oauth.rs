@@ -126,18 +126,23 @@ fn token_exchange_params_include_secret_when_set() {
     assert_eq!(as_map["client_secret"], "test-client-secret");
 }
 
+// option_env! bakes values at compile time (ADR 0008), so the tests compare
+// against the same env as seen at build time: unset -> None, set -> reflected.
+// Any hardcoded credential would diverge from this and fail the guard.
 #[test]
-fn google_client_secret_is_none_without_env() {
-    assert!(
-        google_client_secret().is_none(),
-        "no client secret may be baked in without RUNEGALE_GOOGLE_CLIENT_SECRET"
+fn google_client_secret_comes_only_from_build_env() {
+    assert_eq!(
+        google_client_secret(),
+        option_env!("RUNEGALE_GOOGLE_CLIENT_SECRET"),
+        "client secret must come only from RUNEGALE_GOOGLE_CLIENT_SECRET at build time, never hardcoded"
     );
 }
 
 #[test]
-fn google_client_id_is_none_without_env() {
-    assert!(
-        google_client_id().is_none(),
-        "no client id may be baked in without RUNEGALE_GOOGLE_CLIENT_ID"
+fn google_client_id_comes_only_from_build_env() {
+    assert_eq!(
+        google_client_id(),
+        option_env!("RUNEGALE_GOOGLE_CLIENT_ID"),
+        "client id must come only from RUNEGALE_GOOGLE_CLIENT_ID at build time, never hardcoded"
     );
 }
