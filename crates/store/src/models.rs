@@ -108,6 +108,7 @@ pub struct ThreadRecord {
     pub subject: String,
     pub snippet: String,
     pub latest_date_ms: i64,
+    pub sync_order: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +119,7 @@ pub struct ThreadSummary {
     pub snippet: String,
     pub latest_date_ms: i64,
     pub unread_count: u32,
+    pub sync_order: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,12 +131,13 @@ pub struct ThreadListItem {
     pub senders: Vec<String>,
     pub latest_date_ms: i64,
     pub unread_count: u32,
+    pub sync_order: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageCursor {
     pub latest_date_ms: i64,
-    pub thread_id: String,
+    pub sync_order: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

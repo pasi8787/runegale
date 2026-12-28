@@ -28,6 +28,10 @@ const NON_COPY_ATTRIBUTES = new Set([
   "name",
   "type",
   "role",
+  // aria-current/aria-live values are spec-defined protocol tokens
+  // ("page", "true", "polite"…), never rendered copy.
+  "aria-current",
+  "aria-live",
   "lang",
   "dir",
   "htmlFor",
@@ -42,6 +46,8 @@ const PLUMBING_TEXT_PATTERNS = [
   /^[a-z0-9]+(?:-[a-z0-9]+)+$/,
   /^[a-z0-9]+(?:_[a-z0-9]+)+$/,
   /[*\\/]/,
+  // Browser connectivity event names: machine-facing, never shown to users.
+  /^(online|offline)$/,
 ];
 
 const IDENTIFIER_SHAPE = /^[A-Za-z][A-Za-z0-9]*$/;

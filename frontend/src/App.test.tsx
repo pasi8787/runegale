@@ -23,6 +23,10 @@ vi.mock("./ipc/client", () => ({
   addGmailAccount: vi.fn(),
   listThreads: vi.fn(),
   prefetchThreadBodies: vi.fn(),
+  reconnectAccount: vi.fn(),
+  checkNow: vi.fn(),
+  onSyncProgress: vi.fn(() => Promise.resolve(() => {})),
+  onAccountStatus: vi.fn(() => Promise.resolve(() => {})),
   asAccountError: (error: unknown) => {
     if (
       typeof error === "object" &&
@@ -41,6 +45,10 @@ import {
   listAccounts,
   listThreads,
   prefetchThreadBodies,
+  reconnectAccount,
+  checkNow,
+  onSyncProgress,
+  onAccountStatus,
 } from "./ipc/client";
 import { App } from "./App";
 
@@ -60,6 +68,7 @@ const threadItem = {
   senders: ["sender@example.com"],
   latest_date_ms: 1_700_000_000_000,
   unread_count: 1,
+  sync_order: 0,
 };
 
 const threadsStoreError = {
@@ -75,6 +84,13 @@ describe("App", () => {
     vi.mocked(addGmailAccount).mockReset();
     vi.mocked(listThreads).mockReset();
     vi.mocked(prefetchThreadBodies).mockReset();
+    vi.mocked(reconnectAccount).mockReset();
+    vi.mocked(checkNow).mockReset();
+    vi.mocked(checkNow).mockResolvedValue({ account_id: "", outcome: "ok" });
+    vi.mocked(onSyncProgress).mockClear();
+    vi.mocked(onAccountStatus).mockClear();
+    vi.mocked(onSyncProgress).mockResolvedValue(() => {});
+    vi.mocked(onAccountStatus).mockResolvedValue(() => {});
     vi.mocked(listAccounts).mockResolvedValue([]);
     vi.mocked(listThreads).mockResolvedValue({ items: [], next_cursor: null });
     vi.mocked(prefetchThreadBodies).mockResolvedValue({
@@ -153,7 +169,7 @@ describe("App", () => {
   it("load_more_failure_surfaces_an_error_with_retry_instead_of_being_swallowed", async () => {
     const cursor = {
       latest_date_ms: threadItem.latest_date_ms,
-      thread_id: threadItem.id,
+      sync_order: threadItem.sync_order,
     };
     vi.mocked(listAccounts).mockResolvedValue([account]);
     vi.mocked(listThreads)
@@ -176,7 +192,7 @@ describe("App", () => {
   it("load_more_retry_button_refetches_the_cursor_and_keeps_loaded_pages", async () => {
     const cursor = {
       latest_date_ms: threadItem.latest_date_ms,
-      thread_id: threadItem.id,
+      sync_order: threadItem.sync_order,
     };
     vi.mocked(listAccounts).mockResolvedValue([account]);
     vi.mocked(listThreads)
@@ -205,7 +221,7 @@ describe("App", () => {
   it("successful_load_more_after_failure_clears_the_stale_error", async () => {
     const cursor = {
       latest_date_ms: threadItem.latest_date_ms,
-      thread_id: threadItem.id,
+      sync_order: threadItem.sync_order,
     };
     vi.mocked(listAccounts).mockResolvedValue([account]);
     vi.mocked(listThreads)

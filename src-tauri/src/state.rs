@@ -247,7 +247,13 @@ impl SyncEngine {
                 poller.tick(now_ms).await
             };
             match outcome {
-                Ok(PollOutcome::Applied { .. } | PollOutcome::UpToDate) => {
+                Ok(PollOutcome::Applied { .. }) => {
+                    self.set_status(&account_id, AccountStatus::UpToDate).await;
+                    // New mail arrived without a status change; dedup would
+                    // swallow it, so emit unconditionally to refresh open lists.
+                    status.notify(&account_id, AccountStatus::UpToDate);
+                }
+                Ok(PollOutcome::UpToDate) => {
                     self.set_status(&account_id, AccountStatus::UpToDate).await;
                     status.transition(&account_id, AccountStatus::UpToDate);
                 }
@@ -848,6 +854,7 @@ mod tests {
                     subject: "Subject".to_owned(),
                     snippet: String::new(),
                     latest_date_ms: 0,
+                    sync_order: 0,
                 },
             )
             .expect("seed thread");
@@ -962,6 +969,7 @@ mod tests {
                         subject: format!("Subject {index}"),
                         snippet: String::new(),
                         latest_date_ms: i64::try_from(index).expect("index fits") * 1_000,
+                        sync_order: 0,
                     },
                 )
                 .expect("seed thread");

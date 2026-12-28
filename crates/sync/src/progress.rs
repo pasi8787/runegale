@@ -30,6 +30,7 @@ impl From<&ProgressEvent> for SyncProgressPayload {
             phase: match event.phase {
                 InitialPhase::ProfileLabels => "profile_labels",
                 InitialPhase::ThreadIndex => "thread_index",
+                InitialPhase::ThreadMetadata => "thread_metadata",
             },
             fetched: event.fetched,
             total_estimate: event.total_estimate,
@@ -89,9 +90,24 @@ impl AccountStatusEvents {
             }
             last.insert(account_id.to_owned(), status_str);
         }
+        self.emit_status(account_id, status)
+    }
+
+    /// Emits even when the status equals the last emitted one. Used when
+    /// data changed without a status change (an incremental poll applied
+    /// new records), so listeners know to refresh.
+    pub fn notify(&self, account_id: &str, status: AccountStatus) -> bool {
+        self.last
+            .lock()
+            .expect("status dedup lock")
+            .insert(account_id.to_owned(), status.as_str());
+        self.emit_status(account_id, status)
+    }
+
+    fn emit_status(&self, account_id: &str, status: AccountStatus) -> bool {
         let payload = AccountStatusPayload {
             account_id: account_id.to_owned(),
-            status: status_str,
+            status: status.as_str(),
         };
         match serde_json::to_value(&payload) {
             Ok(payload) => {

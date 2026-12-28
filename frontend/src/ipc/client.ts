@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type Provider = "gmail" | "microsoft";
 
@@ -22,6 +23,36 @@ export interface AccountError {
   message: string;
 }
 
+export const SYNC_PROGRESS_EVENT = "sync://progress";
+export const ACCOUNT_STATUS_EVENT = "account://status";
+
+export interface SyncProgressEvent {
+  phase: "profile_labels" | "thread_index" | "thread_metadata";
+  fetched: number;
+  total_estimate: number;
+}
+
+export interface AccountStatusEvent {
+  account_id: string;
+  status: AccountStatus;
+}
+
+export function onSyncProgress(
+  handler: (payload: SyncProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<SyncProgressEvent>(SYNC_PROGRESS_EVENT, (event) =>
+    handler(event.payload),
+  );
+}
+
+export function onAccountStatus(
+  handler: (payload: AccountStatusEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<AccountStatusEvent>(ACCOUNT_STATUS_EVENT, (event) =>
+    handler(event.payload),
+  );
+}
+
 export function listAccounts(): Promise<AccountDto[]> {
   return invoke<AccountDto[]>("account_list");
 }
@@ -32,6 +63,12 @@ export function addGmailAccount(): Promise<AccountDto> {
 
 export function reconnectAccount(accountId: string): Promise<AccountDto> {
   return invoke<AccountDto>("account_reconnect", { accountId });
+}
+
+export function checkNow(
+  accountId: string,
+): Promise<{ account_id: string; outcome: string }> {
+  return invoke("account_check_now", { accountId });
 }
 
 export interface PrefetchEntryDto {
@@ -60,11 +97,12 @@ export interface ThreadListItem {
   senders: string[];
   latest_date_ms: number;
   unread_count: number;
+  sync_order: number;
 }
 
 export interface ThreadCursor {
   latest_date_ms: number;
-  thread_id: string;
+  sync_order: number;
 }
 
 export interface ThreadListPage {

@@ -12,7 +12,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0003_threads_bodies_empty",
         include_str!("../migrations/0003_threads_bodies_empty.sql"),
     ),
+    (
+        "0004_thread_sync_order",
+        include_str!("../migrations/0004_thread_sync_order.sql"),
+    ),
 ];
+
+/// The full migration list, exposed so upgrade tests can replay a prefix
+/// and verify a migration against pre-migration data.
+#[doc(hidden)]
+pub fn migrations() -> &'static [(&'static str, &'static str)] {
+    MIGRATIONS
+}
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;

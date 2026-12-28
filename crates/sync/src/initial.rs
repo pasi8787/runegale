@@ -1,5 +1,5 @@
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -7,10 +7,12 @@ use encoding_rs::Encoding;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use runegale_domain::ApiError;
+use runegale_domain::{ApiError, ApiErrorCode};
 use runegale_gmail::api::{
-    GmailApi, Message, MessageHeader, MessagePart, Thread, ThreadPage, DEFAULT_PAGE_SIZE,
+    GmailApi, Message, MessageFormat, MessageHeader, MessagePart, Thread, ThreadPage,
+    DEFAULT_PAGE_SIZE,
 };
+use runegale_gmail::retry::{QuotaRetryPolicy, with_quota_retry};
 use runegale_store::{
     LabelRecord, LabelRepo, MessageRecord, MessageRepo, ParseStatus, PartRecord, PartRepo,
     RawState, StoreError, SyncStateRepo, ThreadRecord, ThreadRepo,
@@ -77,7 +79,13 @@ impl From<rusqlite::Error> for SyncError {
 pub enum InitialPhase {
     ProfileLabels,
     ThreadIndex,
+    ThreadMetadata,
 }
+
+// ADR 0010: `threads.get(format=metadata)` is budgeted at ≤40 of the
+// 6,000-units/min ceiling; pacing keeps a sustained run inside ~40% of it
+// and lets the quota-aware retry backpressure be the hard limiter.
+const METADATA_PACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressEvent {
@@ -106,12 +114,13 @@ enum Stage {
     #[default]
     A,
     B,
+    C,
     Done,
 }
 
-// Stage "c" predates ADR 0009 step 2, which collapsed the pipeline into A/B;
-// accounts that finished it hold a complete thread index, so it maps to Done
-// instead of restarting the phase A listing.
+// Legacy stage "c" was the removed full-body phase (ADR 0009): accounts that
+// finished it hold a complete thread index without metadata, which is exactly
+// the resumption point of the new metadata phase C.
 impl<'de> Deserialize<'de> for Stage {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -120,8 +129,9 @@ impl<'de> Deserialize<'de> for Stage {
         match String::deserialize(deserializer)?.as_str() {
             "a" => Ok(Stage::A),
             "b" => Ok(Stage::B),
-            "done" | "c" => Ok(Stage::Done),
-            other => Err(serde::de::Error::unknown_variant(other, &["a", "b", "done", "c"])),
+            "c" => Ok(Stage::C),
+            "done" => Ok(Stage::Done),
+            other => Err(serde::de::Error::unknown_variant(other, &["a", "b", "c", "done"])),
         }
     }
 }
@@ -132,6 +142,11 @@ struct ProgressState {
     phase: String,
     #[serde(default)]
     stage: Stage,
+    // Set once phase C completed for the current thread index. Rows phase C
+    // can never date (server-side deletions, threads without internalDate)
+    // would otherwise re-trigger the heal on every start.
+    #[serde(default)]
+    metadata_done: bool,
 }
 
 fn default_phase() -> String {
@@ -166,6 +181,7 @@ pub struct InitialSync<'a, A: GmailApi> {
     account_id: &'a str,
     query: &'a str,
     page_size: u32,
+    metadata_pace: Duration,
     sink: &'a dyn ProgressSink,
 }
 
@@ -182,6 +198,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             account_id,
             query: "",
             page_size: DEFAULT_PAGE_SIZE,
+            metadata_pace: METADATA_PACE,
             sink,
         }
     }
@@ -196,12 +213,18 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
         self
     }
 
+    pub fn with_metadata_pace(mut self, pace: Duration) -> Self {
+        self.metadata_pace = pace;
+        self
+    }
+
     pub async fn run(&mut self) -> Result<InitialSyncReport, SyncError> {
         let state = SyncStateRepo::ensure(self.conn, self.account_id)?;
         let progress: ProgressState =
             serde_json::from_str(&state.progress_json).unwrap_or_else(|_| ProgressState {
                 phase: PHASE_INITIAL.to_string(),
                 stage: Stage::A,
+                metadata_done: false,
             });
         let mut stage = progress.stage;
         let mut history_id = state.history_id.clone();
@@ -211,11 +234,33 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
 
+        // Once incremental sync takes over, the poller rewrites progress_json
+        // with its own schema, so the stored stage cannot signal completion
+        // anymore. A non-initial phase plus a persisted history id and a
+        // completed cursor are the durable signal that the index is synced;
+        // only the one-shot ADR-0010 metadata heal may remain.
+        if progress.phase != PHASE_INITIAL && history_id.is_some() && cursor.completed {
+            stage = Stage::Done;
+        }
+
         let account_id = self.account_id;
         let api = self.api;
         let sink = self.sink;
         let query = self.query;
         let page_size = self.page_size;
+
+        // Pre-ADR-0010 installs completed with every row at latest_date_ms = 0
+        // (threads.list is index-only), so a "done" account whose rows stayed
+        // undated must be downgraded to stage C; otherwise no writer is left
+        // to ever fetch display metadata and the list stays date-less forever.
+        // The marker keeps the heal one-shot: rows phase C cannot date stay
+        // date-less instead of re-running the heal on every start.
+        if stage == Stage::Done
+            && !progress.metadata_done
+            && has_undated_threads(self.conn, account_id)?
+        {
+            stage = Stage::C;
+        }
 
         if stage < Stage::B {
             let (hid, cur) = run_phase_a(api, sink, account_id, self.conn).await?;
@@ -224,7 +269,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             stage = Stage::B;
         }
 
-        if stage < Stage::Done {
+        if stage < Stage::C {
             run_phase_b(
                 api,
                 sink,
@@ -234,6 +279,20 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
                 self.conn,
                 &mut cursor,
                 history_id.as_deref(),
+            )
+            .await?;
+            stage = Stage::C;
+        }
+
+        if stage < Stage::Done {
+            run_phase_c(
+                api,
+                sink,
+                account_id,
+                self.conn,
+                self.metadata_pace,
+                history_id.as_deref(),
+                &cursor,
             )
             .await?;
             stage = Stage::Done;
@@ -246,12 +305,16 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
         if stage == Stage::Done && !cursor.completed {
             let tx = self.conn.transaction()?;
             cursor.completed = true;
+            // Re-read instead of reusing the entry snapshot: phases A–C of
+            // this run may have rewritten progress_json (notably phase C's
+            // metadata_done marker), and the stale snapshot would clobber it.
+            let progress_json = SyncStateRepo::ensure(&tx, account_id)?.progress_json;
             SyncStateRepo::save_cursor(
                 &tx,
                 account_id,
                 history_id.as_deref(),
                 Some(&serde_json::to_string(&cursor)?),
-                &state.progress_json,
+                &progress_json,
             )?;
             tx.commit()?;
         }
@@ -320,6 +383,7 @@ async fn run_phase_a<A: GmailApi>(
     let progress = ProgressState {
         phase: PHASE_INITIAL.to_string(),
         stage: Stage::B,
+        metadata_done: false,
     };
     SyncStateRepo::save_cursor(
         &tx,
@@ -362,7 +426,16 @@ async fn run_phase_b<A: GmailApi>(
         total_estimate: cursor.threads_total_estimate,
     });
 
-    let mut indexed_total = 0u64;
+    // Resume safety: sync_order of already-persisted rows survives the
+    // upsert conflict, so a resumed run must continue numbering after them
+    // instead of re-issuing 0..n.
+    let mut indexed_total: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM threads WHERE account_id = ?1",
+        params![account_id],
+        |row| row.get::<_, i64>(0),
+    )?
+    .try_into()
+    .map_err(|_| SyncError::Protocol("thread count overflowed u64"))?;
     loop {
         let page: ThreadPage = api
             .list_threads(query, cursor.page_token.as_deref(), page_size)
@@ -370,30 +443,31 @@ async fn run_phase_b<A: GmailApi>(
 
         let tx = conn.transaction()?;
         for thread in &page.threads {
-            ThreadRepo::upsert(
-                &tx,
-                &thread_record(account_id, thread),
-            )?;
+            // ADR 0010: threads.list carries no display metadata; the row is
+            // indexed with its list position so undated threads keep the
+            // newest-first fallback order until phase C dates them.
+            let mut record = thread_record(account_id, thread);
+            record.sync_order = indexed_total as i64;
+            indexed_total += 1;
+            ThreadRepo::upsert(&tx, &record)?;
         }
-        indexed_total += page.threads.len() as u64;
         let previous_token = cursor.page_token.take();
         cursor.page_token = page.next_page_token.clone();
         if cursor.page_token.is_some() && cursor.page_token == previous_token {
             return Err(SyncError::Protocol("page token did not advance"));
         }
-        if let Some(estimate) = page.result_size_estimate {
-            cursor.threads_total_estimate = estimate;
-        }
         // The final page commits the completion flag atomically with the
-        // cursor and the done stage: no run can observe a finished thread
-        // index with an incomplete cursor (#78 review).
+        // cursor and the stage transition: no run can observe a finished
+        // thread index with an incomplete cursor (#78 review).
         let finalizing = cursor.page_token.is_none();
         if finalizing {
             cursor.completed = true;
         }
         let progress = ProgressState {
             phase: PHASE_INITIAL.to_string(),
-            stage: if finalizing { Stage::Done } else { Stage::B },
+            stage: if finalizing { Stage::C } else { Stage::B },
+            // Phase B completing implies phase C has not run for this index.
+            metadata_done: false,
         };
         SyncStateRepo::save_cursor(
             &tx,
@@ -434,7 +508,163 @@ pub(crate) fn thread_record(account_id: &str, thread: &Thread) -> ThreadRecord {
         subject: thread_subject(thread),
         snippet: thread_snippet(thread),
         latest_date_ms: thread_latest_date(thread),
+        sync_order: 0,
     }
+}
+
+fn has_undated_threads(conn: &Connection, account_id: &str) -> Result<bool, SyncError> {
+    let undated: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM threads WHERE account_id = ?1 AND latest_date_ms = 0",
+        params![account_id],
+        |row| row.get(0),
+    )?;
+    Ok(undated > 0)
+}
+
+/// ADR 0010 phase C: `threads.get(format=metadata)` per undated thread in
+/// list order. Rows gain their date immediately, so the list fills
+/// top-down and an interrupted run resumes by simply re-querying the
+/// undated set. Metadata upserts never touch cached bodies.
+async fn run_phase_c<A: GmailApi>(
+    api: &A,
+    sink: &dyn ProgressSink,
+    account_id: &str,
+    conn: &mut Connection,
+    pace: Duration,
+    history_id: Option<&str>,
+    cursor: &InitialCursor,
+) -> Result<u64, SyncError> {
+    let start = Instant::now();
+    // Snapshot the undated set once: iterating a fixed list terminates even
+    // when a fetch yields no date (empty thread, message without
+    // internalDate), which a re-queried undated set would loop on forever.
+    let undated_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT provider_thread_id FROM threads
+             WHERE account_id = ?1 AND latest_date_ms = 0
+             ORDER BY sync_order ASC",
+        )?;
+        let rows = stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
+        let mut undated_ids = Vec::new();
+        for row in rows {
+            match row {
+                Ok(provider_thread_id) => undated_ids.push(provider_thread_id),
+                // Silently dropping a row would strand a thread with no date
+                // and no order until the next full resync, so surface it.
+                Err(err) => tracing::warn!(
+                    account_id,
+                    %err,
+                    "phase C snapshot: unreadable thread row skipped",
+                ),
+            }
+        }
+        undated_ids
+    };
+    let total_estimate = undated_ids.len() as u64;
+    sink.on_progress(ProgressEvent {
+        phase: InitialPhase::ThreadMetadata,
+        fetched: 0,
+        total_estimate,
+    });
+    let policy = QuotaRetryPolicy::default();
+    let mut fetched = 0u64;
+    for provider_thread_id in undated_ids {
+        if fetched > 0 {
+            tokio::time::sleep(pace).await;
+        }
+        let thread = match with_quota_retry(&policy, || {
+            api.get_thread(&provider_thread_id, MessageFormat::Metadata)
+        })
+        .await
+        {
+            Ok(thread) => thread,
+            Err(error) if error.code() == ApiErrorCode::NotFound => {
+                // The thread was deleted server-side after the index was
+                // built. Failing the run would block polling forever and the
+                // heal would retry it on every start; leave the row date-less
+                // and let the next full resync prune it.
+                tracing::warn!(
+                    account_id,
+                    provider_thread_id = %provider_thread_id,
+                    code = error.code().as_str(),
+                    "phase C: thread is gone from the server; left date-less",
+                );
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let tx = conn.transaction()?;
+        ThreadRepo::upsert(&tx, &thread_record(account_id, &thread))?;
+        for message in &thread.messages {
+            store_message_metadata(&tx, account_id, &thread.id, message)?;
+        }
+        tx.commit()?;
+        fetched += 1;
+        sink.on_progress(ProgressEvent {
+            phase: InitialPhase::ThreadMetadata,
+            fetched,
+            total_estimate,
+        });
+    }
+    let tx = conn.transaction()?;
+    let progress = ProgressState {
+        phase: PHASE_INITIAL.to_string(),
+        stage: Stage::Done,
+        metadata_done: true,
+    };
+    SyncStateRepo::save_cursor(
+        &tx,
+        account_id,
+        history_id,
+        Some(&serde_json::to_string(cursor)?),
+        &serde_json::to_string(&progress)?,
+    )?;
+    tx.commit()?;
+    let elapsed = start.elapsed();
+    tracing::info!(
+        phase = "thread_metadata",
+        elapsed_ms = elapsed.as_millis(),
+        threads_enriched = fetched,
+        "initial sync phase C complete"
+    );
+    Ok(fetched)
+}
+
+pub(crate) fn store_message_metadata(
+    conn: &Connection,
+    account_id: &str,
+    provider_thread_id: &str,
+    message: &Message,
+) -> Result<(), SyncError> {
+    let thread_row_id = format!("{account_id}:{provider_thread_id}");
+    let headers: Vec<MessageHeader> = message
+        .payload
+        .as_ref()
+        .map(|p| p.headers.clone())
+        .unwrap_or_default();
+    let subject = find_header(&headers, "Subject").unwrap_or_default();
+    let senders = find_header(&headers, "From").map(|v| vec![v]).unwrap_or_default();
+    let date_ms = message
+        .internal_date
+        .as_deref()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    MessageRepo::upsert_metadata(
+        conn,
+        &MessageRecord {
+            account_id: account_id.to_string(),
+            thread_id: thread_row_id,
+            provider_message_id: message.id.clone(),
+            subject,
+            senders,
+            date_ms,
+            snippet: message.snippet.clone().unwrap_or_default(),
+            raw: None,
+            raw_state: RawState::Absent,
+            parse_status: ParseStatus::Pending,
+        },
+    )?;
+    Ok(())
 }
 
 fn thread_subject(thread: &Thread) -> String {

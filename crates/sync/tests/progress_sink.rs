@@ -47,22 +47,50 @@ fn progress_sink_emits_phase_fetched_and_estimate() {
         fetched: 42,
         total_estimate: 100,
     });
+    sink.on_progress(ProgressEvent {
+        phase: InitialPhase::ThreadMetadata,
+        fetched: 7,
+        total_estimate: 100,
+    });
 
     let events = recorded(&recorder);
-    assert_eq!(events.len(), 2, "one event per progress callback");
-    let expected_phases = ["profile_labels", "thread_index"];
+    assert_eq!(events.len(), 3, "one event per progress callback");
+    let expected_phases = ["profile_labels", "thread_index", "thread_metadata"];
     for (index, (name, payload)) in events.iter().enumerate() {
         assert_eq!(name, "sync://progress");
         let expected = SyncProgressPayload {
             phase: expected_phases[index],
-            fetched: [0, 42][index],
-            total_estimate: [0, 100][index],
+            fetched: [0, 42, 7][index],
+            total_estimate: [0, 100, 100][index],
         };
         assert_eq!(
             serde_json::to_value(&expected).unwrap(),
             *payload,
             "payload carries only phase, fetched and total_estimate"
         );
+    }
+}
+
+#[test]
+fn notify_re_emits_unchanged_status_without_breaking_dedup() {
+    let (emit, recorder) = fake_emitter();
+    let status = AccountStatusEvents::new(emit);
+
+    assert!(status.transition("acct-1", AccountStatus::UpToDate));
+    assert!(
+        status.notify("acct-1", AccountStatus::UpToDate),
+        "data-changed notifications bypass dedup"
+    );
+    assert!(
+        !status.transition("acct-1", AccountStatus::UpToDate),
+        "dedup memory stays accurate after notify"
+    );
+
+    let events = recorded(&recorder);
+    assert_eq!(events.len(), 2, "one transition plus one notify");
+    for (name, payload) in &events {
+        assert_eq!(name, "account://status");
+        assert_eq!(payload["status"], serde_json::json!("up_to_date"));
     }
 }
 
