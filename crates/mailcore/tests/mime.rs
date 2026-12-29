@@ -180,6 +180,30 @@ fn incomplete_input_is_detected() {
 }
 
 #[test]
+fn unparseable_content_type_fails() {
+    // Regression (#68): mail-parser returns `None` from `content_type()`
+    // both when no Content-Type header is present and when a present
+    // header does not parse; only the former may default to text/plain.
+    let cases: [&[u8]; 4] = [
+        b"Content-Type: /plain\r\n\r\nbody\r\n",
+        b"Content-Type: /\r\n\r\nbody\r\n",
+        b"Content-Type: \r\n\r\nbody\r\n",
+        b"Content-Type: ; charset=utf-8\r\n\r\nbody\r\n",
+    ];
+    for raw in cases {
+        assert_eq!(parse_message(raw).status, ParseStatus::Failed, "{raw:?}");
+    }
+    // A nested part with an unparseable Content-Type fails as well.
+    let nested =
+        b"Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: /plain\r\n\r\nx\r\n--B--\r\n";
+    assert_eq!(parse_message(nested).status, ParseStatus::Failed);
+    // No Content-Type header at all still parses as text/plain.
+    let message = parse_message(b"Subject: no content type\r\n\r\nbody\r\n");
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("body\r\n"));
+}
+
+#[test]
 fn folded_headers_unfold() {
     // RFC 5322 §2.2.3 folding: CRLF followed by whitespace continues the value.
     let raw = b"Subject: hel\r\n lo\r\nFrom: =?UTF-8?B?c8O8w59l?=\r\n <a@example.com>\r\n\r\nbody";
@@ -187,6 +211,28 @@ fn folded_headers_unfold() {
     assert_eq!(message.status, ParseStatus::Parsed);
     assert_eq!(header_value(&message, "Subject"), "hel lo");
     assert_eq!(header_value(&message, "From"), "süße <a@example.com>");
+}
+
+#[test]
+fn folded_headers_unfold_across_value_forms() {
+    // Regression (#68): mail-parser unfolds `Text`-form values like Subject
+    // itself but keeps CRLF folds in values parsed as raw (X-Plain), as
+    // addresses (X-Sender), or as text lists (Message-ID), which used to
+    // surface verbatim in header values.
+    let raw = b"X-Plain: first\r\n second\r\nX-Sender: first\r\n second\r\nMessage-ID: <first\r\n second>\r\nSubject: first\r\n second\r\n\r\nbody";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(header_value(&message, "X-Plain"), "first second");
+    assert_eq!(header_value(&message, "X-Sender"), "first second");
+    assert_eq!(header_value(&message, "Message-ID"), "first second");
+    assert_eq!(header_value(&message, "Subject"), "first second");
+
+    // A fold between adjacent encoded words is removed per RFC 2047 rather
+    // than surviving decoding as a literal line break.
+    let encoded = b"X-Encoded: =?UTF-8?Q?first?=\r\n =?UTF-8?Q?second?=\r\n\r\nbody";
+    let message = parse_message(encoded);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(header_value(&message, "X-Encoded"), "firstsecond");
 }
 
 #[test]

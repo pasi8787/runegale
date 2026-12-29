@@ -130,21 +130,32 @@ pub fn parse_message(raw: &[u8]) -> ParsedMessage {
 }
 
 fn header_value(header: &mail_parser::Header) -> String {
-    let raw = match header.value().as_text() {
+    let text = match header.value().as_text() {
         Some(text) => text.to_owned(),
-        // raw_value keeps folded line breaks and spans past the final line
-        // break; unfold per RFC 5322 §2.2.3, then trim to match as_text.
-        None => {
-            let unfolded: Vec<u8> = header
-                .raw_value()
-                .iter()
-                .copied()
-                .filter(|&byte| !matches!(byte, b'\r' | b'\n'))
-                .collect();
-            String::from_utf8_lossy(&unfolded).trim().to_owned()
-        }
+        None => String::from_utf8_lossy(header.raw_value()).into_owned(),
     };
-    charset::decode_rfc2047(&raw)
+    charset::decode_rfc2047(&unfold(&text))
+}
+
+// mail-parser unfolds `Text`-form values itself but keeps CRLF folds in
+// values parsed as raw, as text lists (Message-ID), or as addresses, and a
+// fold before an encoded word would otherwise survive RFC 2047 decoding as
+// a literal line break; unfold every value per RFC 5322 §2.2.3 so folds
+// collapse to a single space.
+fn unfold(value: &str) -> String {
+    if !value.contains(['\r', '\n']) {
+        return value.to_owned();
+    }
+    let mut unfolded = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find(['\r', '\n']) {
+        let (line, tail) = rest.split_at(at);
+        unfolded.push_str(line.trim_end_matches([' ', '\t']));
+        unfolded.push(' ');
+        rest = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+    }
+    unfolded.push_str(rest);
+    unfolded.trim().to_owned()
 }
 
 /// A stored message is complete only when mail-parser reports no structural
@@ -164,7 +175,11 @@ fn is_complete(message: &mail_parser::Message<'_>) -> bool {
 
 fn valid_content_type(part: &MessagePart) -> bool {
     let Some(content_type) = part.content_type() else {
-        return true;
+        // `content_type()` is None both when no Content-Type header is
+        // present (the part defaults to text/plain) and when a present
+        // header fails to parse without flagging a problem; only the
+        // former is acceptable.
+        return !part.headers().contains("content-type");
     };
     let Some(subtype) = content_type.subtype() else {
         return false;
