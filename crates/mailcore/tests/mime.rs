@@ -1,0 +1,167 @@
+use std::sync::Arc;
+
+use runegale_mailcore::mime::{ParseCache, ParseStatus};
+use runegale_mailcore::{parse_message, ParsedMessage};
+
+const ALTERNATIVE: &[u8] = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Multi-part\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"ALTB\"\r\n\r\n--ALTB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain text body\r\n--ALTB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>html body</p>\r\n--ALTB--\r\n";
+
+const RELATED: &[u8] = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"RELB\"; type=\"text/html\"\r\n\r\n--RELB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<img src=\"cid:logo@example.com\" alt=\"logo\">\r\n--RELB\r\nContent-Type: image/png\r\nContent-ID: <logo@example.com>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--RELB--\r\n";
+
+const MIXED: &[u8] = b"Subject: Attachment\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"MIXB\"\r\n\r\n--MIXB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nsee attached report\r\n--MIXB\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"report.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--MIXB--\r\n";
+
+const QUOTED_PRINTABLE: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\npr=C3=A9f=C3=A9r=\r\nences\r\n";
+
+const BASE64_BODY: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8gYmFzZTY0IHdvcmxkIQ==\r\n";
+
+const SHIFT_JIS_GREETING: [u8; 10] = [0x82, 0xB1, 0x82, 0xF1, 0x82, 0xC9, 0x82, 0xBF, 0x82, 0xCD];
+
+const ISO_2022_JP_GREETING: [u8; 16] = [
+    0x1B, 0x24, 0x42, 0x24, 0x33, 0x24, 0x73, 0x24, 0x4B, 0x24, 0x41, 0x24, 0x4F, 0x1B, 0x28, 0x42,
+];
+
+const SHIFT_JIS_PARAGRAPH: [u8; 115] = [
+    0x82, 0xB1, 0x82, 0xF1, 0x82, 0xC9, 0x82, 0xBF, 0x82, 0xCD, 0x81, 0x41, 0x82, 0xB1, 0x82, 0xEA,
+    0x82, 0xCD, 0x95, 0xB6, 0x8E, 0x9A, 0x89, 0xBB, 0x82, 0xAF, 0x83, 0x65, 0x83, 0x58, 0x83, 0x67,
+    0x82, 0xC5, 0x82, 0xB7, 0x81, 0x42, 0x83, 0x56, 0x83, 0x74, 0x83, 0x67, 0x4A, 0x49, 0x53, 0x82,
+    0xCC, 0x83, 0x54, 0x83, 0x93, 0x83, 0x76, 0x83, 0x8B, 0x83, 0x65, 0x83, 0x4C, 0x83, 0x58, 0x83,
+    0x67, 0x82, 0xC5, 0x82, 0xB7, 0x81, 0x42, 0x83, 0x81, 0x81, 0x5B, 0x83, 0x8B, 0x96, 0x7B, 0x95,
+    0xB6, 0x82, 0xCC, 0x83, 0x47, 0x83, 0x93, 0x83, 0x52, 0x81, 0x5B, 0x83, 0x66, 0x83, 0x42, 0x83,
+    0x93, 0x83, 0x4F, 0x90, 0x84, 0x92, 0xE8, 0x82, 0xC9, 0x8E, 0x67, 0x82, 0xA2, 0x82, 0xDC, 0x82,
+    0xB7, 0x81, 0x42,
+];
+
+fn header_value<'a>(message: &'a ParsedMessage, name: &str) -> &'a str {
+    message
+        .headers
+        .iter()
+        .find(|header| header.name == name)
+        .map(|header| header.value.as_str())
+        .unwrap_or("")
+}
+
+#[test]
+fn multipart_alternative_prefers_html_with_plain_fallback() {
+    let message = parse_message(ALTERNATIVE);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.html.as_deref(), Some("<p>html body</p>"));
+    assert_eq!(message.plain.as_deref(), Some("plain text body"));
+    assert_eq!(message.parts.len(), 2);
+    assert!(message.attachments.is_empty());
+    assert_eq!(header_value(&message, "Subject"), "Multi-part");
+}
+
+#[test]
+fn multipart_related_resolves_cid_parts() {
+    let message = parse_message(RELATED);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    let html = message.html.as_deref().expect("html body");
+    assert!(html.contains("cid:logo@example.com"));
+    let part = message
+        .part_by_content_id("logo@example.com")
+        .expect("inline part referenced by cid");
+    assert_eq!(part.content_type, "image/png");
+    assert_eq!(
+        part.body,
+        vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n']
+    );
+    assert!(message.attachments.is_empty());
+}
+
+#[test]
+fn multipart_mixed_yields_attachment_metadata_only() {
+    let message = parse_message(MIXED);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("see attached report"));
+    assert!(message.html.is_none());
+    assert_eq!(message.attachments.len(), 1);
+    let attachment = &message.attachments[0];
+    assert_eq!(attachment.file_name.as_deref(), Some("report.pdf"));
+    assert_eq!(attachment.content_type, "application/pdf");
+    assert_eq!(attachment.size, 9);
+    assert_eq!(message.parts.len(), 1);
+    assert!(!message
+        .parts
+        .iter()
+        .any(|part| part.content_type == "application/pdf"));
+}
+
+#[test]
+fn quoted_printable_body_decodes() {
+    let message = parse_message(QUOTED_PRINTABLE);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("préférences\r\n"));
+}
+
+#[test]
+fn base64_body_decodes() {
+    let message = parse_message(BASE64_BODY);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("Hello base64 world!"));
+}
+
+#[test]
+fn legacy_charset_header_decodes() {
+    let mut shift_jis =
+        b"Content-Type: text/plain; charset=Shift_JIS\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+            .to_vec();
+    shift_jis.extend_from_slice(&SHIFT_JIS_GREETING);
+    let message = parse_message(&shift_jis);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("こんにちは"));
+
+    let mut iso_2022_jp =
+        b"Content-Type: text/plain; charset=iso-2022-jp\r\nContent-Transfer-Encoding: 7bit\r\n\r\n"
+            .to_vec();
+    iso_2022_jp.extend_from_slice(&ISO_2022_JP_GREETING);
+    let message = parse_message(&iso_2022_jp);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("こんにちは"));
+}
+
+#[test]
+fn malformed_mime_marks_failed_without_panic() {
+    let garbage = b"\x00\x01\x02\x03\xFF\xFE not a mime message at all";
+    let message = parse_message(garbage);
+    assert_eq!(message.status, ParseStatus::Failed);
+    assert!(message.headers.is_empty());
+    assert!(message.html.is_none());
+    assert!(message.plain.is_none());
+    assert!(message.parts.is_empty());
+    assert!(message.attachments.is_empty());
+
+    let truncated = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"TRUNC\"\r\n\r\n--TRUNC\r\nContent-Type: text/plain\r\n\r\ntruncated body\r\n";
+    let message = parse_message(truncated);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("truncated body\r\n"));
+}
+
+#[test]
+fn encoded_word_headers_decode() {
+    let raw = b"Subject: =?UTF-8?B?c8O8w59lIE1haWw=?=\r\nX-Greeting: =?UTF-8?B?QQ==?= =?UTF-8?B?Qg==?=\r\n\r\nbody";
+    let message = parse_message(raw);
+    assert_eq!(header_value(&message, "Subject"), "süße Mail");
+    assert_eq!(header_value(&message, "X-Greeting"), "AB");
+}
+
+#[test]
+fn undetermined_charset_falls_back_to_sniffing() {
+    let decoded = runegale_mailcore::charset::decode(None, &SHIFT_JIS_PARAGRAPH);
+    assert_eq!(
+        decoded,
+        "こんにちは、これは文字化けテストです。シフトJISのサンプルテキストです。メール本文のエンコーディング推定に使います。"
+    );
+}
+
+#[test]
+fn parse_cache_reuses_parsed_results() {
+    let cache = ParseCache::new();
+    let first = cache.get_or_parse(QUOTED_PRINTABLE);
+    let second = cache.get_or_parse(QUOTED_PRINTABLE);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.status, ParseStatus::Parsed);
+    assert_eq!(first.plain.as_deref(), Some("préférences\r\n"));
+    assert_eq!(
+        cache.get_or_parse(b"not a message").status,
+        ParseStatus::Failed
+    );
+}
