@@ -19,6 +19,7 @@ import {
   reconnectAccount,
 } from "./ipc/client";
 import { collectThreadIds, createThreadPrefetch } from "./prefetch";
+import { createProgressRefresh } from "./progressRefresh";
 import { ThreadList } from "./panes/threadlist/ThreadList";
 import { AccountError as AccountErrorView } from "./states/AccountError";
 import { NoAccounts } from "./states/NoAccounts";
@@ -93,6 +94,11 @@ export function App() {
   const refreshThreadsRef = useRef<((accountId: string) => void) | null>(
     null,
   );
+  // #89: progress-driven refreshes replace the first page, like the
+  // up_to_date refresh; once the user has paged in more rows, collapsing
+  // back to page 1 would yank their scroll position, so those refreshes
+  // stand down until the next initial fetch.
+  const listExtendedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -129,6 +135,18 @@ export function App() {
           console.warn(signal, err);
         });
     };
+    // #89: stream rows while the initial sync runs instead of waiting for
+    // up_to_date; the trailing throttle caps re-fetches during the phase-B
+    // enumeration and the phase-C metadata burst to one per window.
+    const progressRefresh = createProgressRefresh(() => {
+      // Re-read at fire time: the trailing edge can land after the
+      // selection moved, the sync ended, or more pages were loaded.
+      const accountId = syncingAccountRef.current;
+      if (accountId === null) return;
+      if (accountId !== activeAccountIdRef.current) return;
+      if (listExtendedRef.current) return;
+      refreshThreadsRef.current?.(accountId);
+    });
     register(
       "account://status",
       onAccountStatus((payload) => {
@@ -171,11 +189,17 @@ export function App() {
         const accountId = syncingAccountRef.current;
         if (accountId === null) return;
         setSyncStatus((prev) => ({ ...prev, [accountId]: payload }));
+        // Only the open account's list is on screen; progress attributed
+        // to another account must not schedule a refresh of it.
+        if (accountId === activeAccountIdRef.current) {
+          progressRefresh.notify();
+        }
       }),
     );
     return () => {
       cancelled = true;
       unlistens.forEach((unlisten) => unlisten());
+      progressRefresh.cancel();
     };
   }, []);
 
@@ -285,6 +309,7 @@ export function App() {
     // Invalidating the page request must also release the load-more guard:
     // any in-flight load-more is now stale and must not block new fetches.
     loadingMoreRef.current = false;
+    listExtendedRef.current = false;
     setThreadsLoading(true);
     setThreadsError(null);
     listThreads(accountId, null)
@@ -333,6 +358,7 @@ export function App() {
     listThreads(activeAccountId, null, nextCursor)
       .then((page) => {
         if (token !== pageRequestRef.current) return;
+        listExtendedRef.current = true;
         setThreads((prev) => [...prev, ...page.items]);
         setNextCursor(page.next_cursor);
         setThreadsError(null);
