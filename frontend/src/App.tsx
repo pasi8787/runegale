@@ -136,11 +136,12 @@ export function App() {
         });
     };
     // #89: stream rows while the initial sync runs instead of waiting for
-    // up_to_date; the trailing throttle caps re-fetches during the phase-B
-    // enumeration and the phase-C metadata burst to one per window.
+    // up_to_date; the throttle anchors a fixed window at the first
+    // notify() and caps re-fetches during the phase-B enumeration and
+    // the phase-C metadata burst to one refresh per window.
     const progressRefresh = createProgressRefresh(() => {
-      // Re-read at fire time: the trailing edge can land after the
-      // selection moved, the sync ended, or more pages were loaded.
+      // Re-read at fire time: the refresh can land after the selection
+      // moved, the sync ended, or more pages were loaded.
       const accountId = syncingAccountRef.current;
       if (accountId === null) return;
       if (accountId !== activeAccountIdRef.current) return;

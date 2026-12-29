@@ -94,6 +94,9 @@ pub enum InitialPhase {
 // window; the retry is the hard limiter.
 const C0_BURST_SIZE: usize = 55;
 const C0_PACE: Duration = Duration::from_millis(250);
+// 1 s/thread keeps C1 combined with the C0 burst at ~4,040 units/min:
+// ~2,000 units of headroom (~33% of the budget) remain on the burst
+// minute; quota-aware retry is the hard limiter.
 const C1_PACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +196,7 @@ pub struct InitialSync<'a, A: GmailApi> {
     account_id: &'a str,
     query: &'a str,
     page_size: u32,
-    metadata_pace: Duration,
+    background_pace: Duration,
     burst_pace: Duration,
     sink: &'a dyn ProgressSink,
 }
@@ -211,7 +214,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             account_id,
             query: "",
             page_size: DEFAULT_PAGE_SIZE,
-            metadata_pace: C1_PACE,
+            background_pace: C1_PACE,
             burst_pace: C0_PACE,
             sink,
         }
@@ -227,8 +230,9 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
         self
     }
 
-    pub fn with_metadata_pace(mut self, pace: Duration) -> Self {
-        self.metadata_pace = pace;
+    /// Pace between C1 background metadata calls; the C0 burst has its own pace.
+    pub fn with_background_pace(mut self, pace: Duration) -> Self {
+        self.background_pace = pace;
         self
     }
 
@@ -309,7 +313,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
                 sink,
                 account_id,
                 self.conn,
-                self.metadata_pace,
+                self.background_pace,
                 self.burst_pace,
                 history_id.as_deref(),
                 &cursor,

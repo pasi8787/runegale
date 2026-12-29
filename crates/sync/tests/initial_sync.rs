@@ -540,7 +540,7 @@ async fn phase_b_persists_cursor_after_each_page() {
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
             .with_page_size(2)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("resume should succeed")
     };
     assert_eq!(
@@ -642,7 +642,7 @@ async fn initial_sync_fetches_thread_metadata_but_never_stores_bodies() {
 
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("sync should succeed")
     };
 
@@ -710,7 +710,7 @@ async fn undated_threads_keep_list_order_until_metadata_arrives() {
 
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("sync should succeed")
     };
     assert_eq!(report.threads_indexed, 3);
@@ -746,7 +746,7 @@ async fn replaying_a_completed_batch_is_idempotent() {
     // First run: complete sync.
     let report1 = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("first run should succeed")
     };
     let threads_1 = count_threads(&db.conn);
@@ -766,7 +766,7 @@ async fn replaying_a_completed_batch_is_idempotent() {
     // Second run replays every phase over already-stored data.
     let report2 = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("replay should succeed")
     };
 
@@ -1067,7 +1067,7 @@ async fn legacy_stage_c_resumes_at_metadata_phase_without_relisting() {
         ));
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("resume must succeed")
     };
     assert_eq!(report.history_id.as_deref(), Some("history-42"));
@@ -1156,7 +1156,7 @@ async fn flagless_cursor_heal_preserves_phase_c_metadata_marker() {
         ));
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("heal run must succeed");
     }
 
@@ -1181,7 +1181,7 @@ async fn flagless_cursor_heal_preserves_phase_c_metadata_marker() {
     let calls_after_first_run = fake.get_call_log().len();
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("second run must succeed");
     }
     assert_eq!(
@@ -1251,7 +1251,7 @@ async fn pre_upgrade_done_account_enriches_undated_threads() {
         ));
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("heal run must succeed")
     };
     assert_eq!(report.history_id.as_deref(), Some("history-42"));
@@ -1318,7 +1318,7 @@ async fn pre_upgrade_done_account_enriches_undated_threads() {
     // whose metadata pass completed and must not re-fetch anything.
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("second run must succeed");
     }
     assert_eq!(
@@ -1376,7 +1376,7 @@ async fn pre_fix_ticked_account_heals_undated_threads_without_resync() {
         ));
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("heal run must succeed")
     };
     assert_eq!(report.history_id.as_deref(), Some("history-42"));
@@ -1461,7 +1461,7 @@ async fn phase_c_resume_enriches_only_still_undated_threads() {
         ));
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("resume must succeed");
     }
     assert_eq!(
@@ -1532,7 +1532,7 @@ async fn phase_c_tolerates_threads_deleted_server_side() {
         .with_get_not_found("t1");
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run()
             .await
             .expect("a server-side deletion must not fail the run");
@@ -1593,7 +1593,7 @@ async fn phase_c_tolerates_threads_deleted_server_side() {
     // The phantom must not re-trigger the heal: a second run fetches nothing.
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("second run must succeed");
     }
     assert_eq!(
@@ -1633,7 +1633,7 @@ async fn phase_c_bursts_the_head_of_the_list_and_paces_the_rest() {
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
             .with_burst_pace(burst_pace)
-            .with_metadata_pace(background_pace);
+            .with_background_pace(background_pace);
         sync.run().await.expect("sync should succeed");
     }
 
@@ -1673,7 +1673,7 @@ async fn phase_c_crash_mid_burst_resumes_from_the_undated_set() {
     let result = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
             .with_burst_pace(burst_pace)
-            .with_metadata_pace(background_pace);
+            .with_background_pace(background_pace);
         sync.run().await
     };
     assert!(result.is_err(), "a mid-burst failure must fail the run");
@@ -1702,7 +1702,7 @@ async fn phase_c_crash_mid_burst_resumes_from_the_undated_set() {
     let report = {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
             .with_burst_pace(burst_pace)
-            .with_metadata_pace(background_pace);
+            .with_background_pace(background_pace);
         sync.run().await.expect("resume should succeed")
     };
     assert_eq!(report.threads_indexed, 60);
@@ -1748,7 +1748,7 @@ async fn phase_c_two_tier_completion_keeps_the_metadata_done_marker() {
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
             .with_burst_pace(std::time::Duration::ZERO)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("sync should succeed");
     }
     let progress: String = db
@@ -1771,7 +1771,7 @@ async fn phase_c_two_tier_completion_keeps_the_metadata_done_marker() {
     {
         let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
             .with_burst_pace(std::time::Duration::ZERO)
-            .with_metadata_pace(std::time::Duration::ZERO);
+            .with_background_pace(std::time::Duration::ZERO);
         sync.run().await.expect("second run must succeed");
     }
     assert_eq!(

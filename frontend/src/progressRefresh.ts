@@ -1,14 +1,17 @@
 // #89 / ADR-0011: the initial sync emits a progress event per phase-B page
 // and per phase-C thread (the C0 metadata burst runs at ~4 events/s), far
-// faster than a thread-list re-fetch should run. A trailing throttle
-// coalesces a burst into at most one refresh per window and never drops
-// the last event, so the tail of a stream always lands in the list.
+// faster than a thread-list re-fetch should run. The throttle anchors a
+// fixed window at the first notify(): at most one refresh per window,
+// fired intervalMs later, so the last event inside a window always lands.
 export const PROGRESS_REFRESH_INTERVAL_MS = 1000;
 
 export interface ProgressRefresh {
-  /** Record progress activity; schedules a refresh if none is pending. */
+  /** Record progress activity; opens a refresh window if none is open. */
   notify(): void;
-  /** Drop any scheduled refresh (unmount / account switch). */
+  /**
+   * Drop the scheduled refresh, if any. Account-switch safety does not
+   * come from this: App re-checks the open account at fire time.
+   */
   cancel(): void;
 }
 
@@ -17,22 +20,17 @@ export function createProgressRefresh(
   intervalMs: number = PROGRESS_REFRESH_INTERVAL_MS,
 ): ProgressRefresh {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let pending = false;
   return {
     notify() {
-      pending = true;
       if (timer !== undefined) return;
       timer = setTimeout(() => {
         timer = undefined;
-        if (!pending) return;
-        pending = false;
         run();
       }, intervalMs);
     },
     cancel() {
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
-      pending = false;
     },
   };
 }
