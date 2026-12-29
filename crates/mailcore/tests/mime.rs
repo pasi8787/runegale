@@ -129,19 +129,86 @@ fn malformed_mime_marks_failed_without_panic() {
     assert!(message.parts.is_empty());
     assert!(message.attachments.is_empty());
 
-    // Lenient boundary: mail-parser accepts a truncated multipart (no closing
-    // boundary) and header-only messages as `Parsed`; `Failed` is reserved for
-    // input mail-parser rejects outright, so status does not flag incompleteness.
+    // A truncated multipart (no closing boundary) leaves mail-parser with the
+    // UNTERMINATED flag; completeness detection turns that into `Failed`
+    // instead of silently accepting the truncated body.
     let truncated = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"TRUNC\"\r\n\r\n--TRUNC\r\nContent-Type: text/plain\r\n\r\ntruncated body\r\n";
     let message = parse_message(truncated);
-    assert_eq!(message.status, ParseStatus::Parsed);
-    assert_eq!(message.plain.as_deref(), Some("truncated body\r\n"));
+    assert_eq!(message.status, ParseStatus::Failed);
+    assert!(message.parts.is_empty());
 
     let header_only = b"Subject: no body\r\nFrom: a@example.com\r\n\r\n";
     let message = parse_message(header_only);
     assert_eq!(message.status, ParseStatus::Parsed);
     assert_eq!(message.plain.as_deref(), Some(""));
     assert_eq!(header_value(&message, "Subject"), "no body");
+}
+
+#[test]
+fn incomplete_input_is_detected() {
+    // mail-parser returns `Some` for many malformed inputs without raising any
+    // error; completeness detection in `parse_message` turns these into
+    // `Failed` so callers never treat truncated MIME as a valid parse.
+
+    // A lone CRLF has no headers at all.
+    assert_eq!(parse_message(b"\r\n").status, ParseStatus::Failed);
+    // A header without the terminating blank line is truncated (NO_BLANK_LINE).
+    assert_eq!(parse_message(b"Subject: hi").status, ParseStatus::Failed);
+    // A header cut off mid-line likewise never reaches a body (NO_BLANK_LINE).
+    assert_eq!(
+        parse_message(b"Subject: hi\r\nX-Others: tru").status,
+        ParseStatus::Failed
+    );
+    // A base64 body whose length is not a multiple of four is truncated.
+    let truncated_base64 =
+        b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8\r\n";
+    assert_eq!(parse_message(truncated_base64).status, ParseStatus::Failed);
+    // A malformed Content-Type (missing subtype / invalid token) is rejected.
+    assert_eq!(
+        parse_message(b"Content-Type: text/\r\n\r\nbody\r\n").status,
+        ParseStatus::Failed
+    );
+    assert_eq!(
+        parse_message(b"Content-Type: ==========\r\n\r\nbody\r\n").status,
+        ParseStatus::Failed
+    );
+    // A multipart without a boundary parameter cannot be split into parts.
+    assert_eq!(
+        parse_message(b"Content-Type: multipart/mixed\r\n\r\nbody\r\n").status,
+        ParseStatus::Failed
+    );
+}
+
+#[test]
+fn folded_headers_unfold() {
+    // RFC 5322 §2.2.3 folding: CRLF followed by whitespace continues the value.
+    let raw = b"Subject: hel\r\n lo\r\nFrom: =?UTF-8?B?c8O8w59l?=\r\n <a@example.com>\r\n\r\nbody";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(header_value(&message, "Subject"), "hel lo");
+    assert_eq!(header_value(&message, "From"), "süße <a@example.com>");
+}
+
+#[test]
+fn rfc2047_handles_folded_separators_and_quoted_strings() {
+    use runegale_mailcore::charset::decode_rfc2047;
+    // Whitespace (including CRLF+WSP folding) between adjacent encoded words is
+    // removed per RFC 2047.
+    assert_eq!(
+        decode_rfc2047("=?UTF-8?B?QQ==?=\r\n =?UTF-8?B?Qg==?="),
+        "AB"
+    );
+    assert_eq!(decode_rfc2047("=?UTF-8?Q?a?=\r\n\t=?UTF-8?Q?b?="), "ab");
+    // A quoted string is literal, so an encoded word inside it is not decoded.
+    assert_eq!(
+        decode_rfc2047("\"=?UTF-8?B?QQ==?=\""),
+        "\"=?UTF-8?B?QQ==?=\""
+    );
+    // An encoded word outside a quoted string is still decoded.
+    assert_eq!(
+        decode_rfc2047("=?UTF-8?B?QQ==?= \"literal\""),
+        "A \"literal\""
+    );
 }
 
 #[test]

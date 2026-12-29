@@ -24,7 +24,8 @@ pub fn decode(declared: Option<&str>, bytes: &[u8]) -> String {
 
 /// Decode RFC 2047 encoded words (`=?charset?B|Q?payload?=`) in a header
 /// value. Plain text passes through unchanged; whitespace between adjacent
-/// encoded words is removed per RFC 2047.
+/// encoded words is removed per RFC 2047, including the CRLF+WSP line folding
+/// of RFC 5322 §2.2.3. Encoded words inside a quoted string stay literal.
 pub fn decode_rfc2047(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -33,20 +34,34 @@ pub fn decode_rfc2047(input: &str) -> String {
         match encoded_word_at(bytes, pos) {
             Some((end, charset, encoding, payload)) => {
                 out.push_str(&decode_encoded_word(charset, encoding, payload));
-                let mut probe = end;
-                while probe < bytes.len() && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
-                    probe += 1;
-                }
+                let probe = skip_folded_whitespace(bytes, end);
                 pos = if encoded_word_at(bytes, probe).is_some() {
                     probe
                 } else {
                     end
                 };
             }
+            None if bytes[pos] == b'"' => {
+                // A quoted string is literal, so an encoded word inside it must
+                // not be decoded; copy through the closing quote or the end.
+                let mut end = pos + 1;
+                while end < bytes.len() {
+                    match bytes[end] {
+                        b'\\' if end + 1 < bytes.len() => end += 2,
+                        b'"' => {
+                            end += 1;
+                            break;
+                        }
+                        _ => end += 1,
+                    }
+                }
+                out.push_str(&input[pos..end]);
+                pos = end;
+            }
             None => {
                 let next = bytes[pos + 1..]
                     .iter()
-                    .position(|&byte| byte == b'=')
+                    .position(|&byte| byte == b'=' || byte == b'"')
                     .map_or(bytes.len(), |offset| pos + 1 + offset);
                 out.push_str(&input[pos..next]);
                 pos = next;
@@ -54,6 +69,30 @@ pub fn decode_rfc2047(input: &str) -> String {
         }
     }
     out
+}
+
+/// Skip a run of ordinary whitespace and folded line breaks (CRLF followed by
+/// whitespace, RFC 5322 §2.2.3) so separators between adjacent encoded words
+/// are found across header folding.
+fn skip_folded_whitespace(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        let start = pos;
+        while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+            pos += 1;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'\r' && bytes[pos + 1] == b'\n' {
+            let mut after = pos + 2;
+            while after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\t') {
+                after += 1;
+            }
+            if after > pos + 2 {
+                pos = after;
+            }
+        }
+        if pos == start {
+            return pos;
+        }
+    }
 }
 
 fn encoded_word_at(bytes: &[u8], pos: usize) -> Option<(usize, &str, char, &[u8])> {

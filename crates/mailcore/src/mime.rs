@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use mail_parser::{MessageParser, MessagePart, PartKind};
+use mail_parser::{Encoding, MessageParser, MessagePart, PartKind};
 
 use crate::charset;
 
@@ -81,14 +81,17 @@ impl ParsedMessage {
     }
 }
 
-/// Parse stored raw MIME bytes; input mail-parser rejects outright yields
-/// [`ParseStatus::Failed`], never a panic. Note that mail-parser itself is
-/// lenient: truncated multipart bodies and header-only messages parse as
-/// [`ParseStatus::Parsed`].
+/// Parse stored raw MIME bytes; malformed or incomplete input yields
+/// [`ParseStatus::Failed`], never a panic. mail-parser alone is lenient and
+/// accepts several truncated or header-less forms, so completeness is checked
+/// separately (see [`is_complete`]).
 pub fn parse_message(raw: &[u8]) -> ParsedMessage {
     let Some(message) = MessageParser::new().parse(raw) else {
         return ParsedMessage::failed();
     };
+    if !is_complete(&message) {
+        return ParsedMessage::failed();
+    }
     let root = message.root();
     let headers = root
         .headers()
@@ -129,12 +132,101 @@ pub fn parse_message(raw: &[u8]) -> ParsedMessage {
 fn header_value(header: &mail_parser::Header) -> String {
     let raw = match header.value().as_text() {
         Some(text) => text.to_owned(),
-        // raw_value spans past the final line break; trim to match as_text.
-        None => String::from_utf8_lossy(header.raw_value())
-            .trim()
-            .to_owned(),
+        // raw_value keeps folded line breaks and spans past the final line
+        // break; unfold per RFC 5322 §2.2.3, then trim to match as_text.
+        None => {
+            let unfolded: Vec<u8> = header
+                .raw_value()
+                .iter()
+                .copied()
+                .filter(|&byte| !matches!(byte, b'\r' | b'\n'))
+                .collect();
+            String::from_utf8_lossy(&unfolded).trim().to_owned()
+        }
     };
     charset::decode_rfc2047(&raw)
+}
+
+/// A stored message is complete only when mail-parser reports no structural
+/// problems and every part's declared MIME is internally consistent. mail-parser
+/// itself accepts several truncated or malformed forms without flagging them,
+/// so this layers the checks it does not make.
+fn is_complete(message: &mail_parser::Message<'_>) -> bool {
+    // A stored message always carries its header block; a lone CRLF parses into
+    // a header-less message that no flag marks.
+    if message.root().headers().is_empty() {
+        return false;
+    }
+    message
+        .parts()
+        .all(|part| !part.has_problems() && valid_content_type(&part) && valid_base64_body(&part))
+}
+
+fn valid_content_type(part: &MessagePart) -> bool {
+    let Some(content_type) = part.content_type() else {
+        return true;
+    };
+    let Some(subtype) = content_type.subtype() else {
+        return false;
+    };
+    if !is_token(content_type.ctype()) || !is_token(subtype) {
+        return false;
+    }
+    // A multipart without a usable boundary cannot be split into parts.
+    !content_type.ctype().eq_ignore_ascii_case("multipart")
+        || content_type
+            .attribute("boundary")
+            .is_some_and(|boundary| !boundary.is_empty())
+}
+
+fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn valid_base64_body(part: &MessagePart) -> bool {
+    if part.encoding() != Encoding::Base64 {
+        return true;
+    }
+    let mut length = 0;
+    let mut padding = 0;
+    for &byte in part.raw_body() {
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return false;
+            }
+            continue;
+        }
+        // Padding must trail the payload, and every payload byte must be in
+        // the base64 alphabet; anything else means the body was truncated.
+        if padding > 0 || !matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/') {
+            return false;
+        }
+        length += 1;
+    }
+    (length + padding) % 4 == 0
 }
 
 fn part_text(part: &MessagePart) -> String {
