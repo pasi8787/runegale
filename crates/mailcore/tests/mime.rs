@@ -129,10 +129,51 @@ fn malformed_mime_marks_failed_without_panic() {
     assert!(message.parts.is_empty());
     assert!(message.attachments.is_empty());
 
+    // Lenient boundary: mail-parser accepts a truncated multipart (no closing
+    // boundary) and header-only messages as `Parsed`; `Failed` is reserved for
+    // input mail-parser rejects outright, so status does not flag incompleteness.
     let truncated = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"TRUNC\"\r\n\r\n--TRUNC\r\nContent-Type: text/plain\r\n\r\ntruncated body\r\n";
     let message = parse_message(truncated);
     assert_eq!(message.status, ParseStatus::Parsed);
     assert_eq!(message.plain.as_deref(), Some("truncated body\r\n"));
+
+    let header_only = b"Subject: no body\r\nFrom: a@example.com\r\n\r\n";
+    let message = parse_message(header_only);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some(""));
+    assert_eq!(header_value(&message, "Subject"), "no body");
+}
+
+#[test]
+fn malformed_encoded_words_stay_literal_text() {
+    use runegale_mailcore::charset::decode_rfc2047;
+    // Regression (#68): a bad terminator after the payload `?` used to compute
+    // `end` mid-character and panic (or silently mis-decode) on non-ASCII suffixes.
+    for input in [
+        "=?UTF-8?B?QQ==?é",
+        "=?UTF-8?B?QQ==?Xé",
+        "=?UTF-8?B?QQ==?世界",
+        "=?UTF-8?B?QQ==",
+        "=?UTF-8?B?QQ==?",
+    ] {
+        assert_eq!(decode_rfc2047(input), input);
+    }
+
+    let raw = "Subject: =?UTF-8?B?QQ==?é\r\n\r\nbody".as_bytes().to_vec();
+    let message = parse_message(&raw);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(header_value(&message, "Subject"), "=?UTF-8?B?QQ==?é");
+}
+
+#[test]
+fn address_headers_decode_rfc2047() {
+    // Regression (#68): mail-parser returns no text for Address values, which
+    // used to bypass RFC 2047 decoding and leak encoded words verbatim.
+    let raw = b"From: =?UTF-8?B?c8O8w59l?= <a@example.com>\r\nTo: b@example.com\r\n\r\nbody";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(header_value(&message, "From"), "süße <a@example.com>");
+    assert_eq!(header_value(&message, "To"), "b@example.com");
 }
 
 #[test]

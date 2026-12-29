@@ -71,6 +71,11 @@ fn encoded_word_at(bytes: &[u8], pos: usize) -> Option<(usize, &str, char, &[u8]
     let rest = rest[1..].strip_prefix(b"?")?;
     let payload_end = rest.iter().position(|&byte| byte == b'?')?;
     let payload = &rest[..payload_end];
+    // Without a valid `?=` terminator, `end` would land mid-character in the
+    // following non-ASCII text and panic on slicing; malformed words stay literal.
+    if !rest[payload_end..].starts_with(b"?=") {
+        return None;
+    }
     let end = pos + 2 + charset_end + 1 + 1 + 1 + payload_end + 2;
     Some((end, charset, char::from(encoding), payload))
 }

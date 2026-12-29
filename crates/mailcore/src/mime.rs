@@ -81,7 +81,10 @@ impl ParsedMessage {
     }
 }
 
-/// Parse stored raw MIME bytes; malformed input yields [`ParseStatus::Failed`], never a panic.
+/// Parse stored raw MIME bytes; input mail-parser rejects outright yields
+/// [`ParseStatus::Failed`], never a panic. Note that mail-parser itself is
+/// lenient: truncated multipart bodies and header-only messages parse as
+/// [`ParseStatus::Parsed`].
 pub fn parse_message(raw: &[u8]) -> ParsedMessage {
     let Some(message) = MessageParser::new().parse(raw) else {
         return ParsedMessage::failed();
@@ -124,10 +127,14 @@ pub fn parse_message(raw: &[u8]) -> ParsedMessage {
 }
 
 fn header_value(header: &mail_parser::Header) -> String {
-    match header.value().as_text() {
-        Some(text) => charset::decode_rfc2047(text),
-        None => String::from_utf8_lossy(header.raw_value()).into_owned(),
-    }
+    let raw = match header.value().as_text() {
+        Some(text) => text.to_owned(),
+        // raw_value spans past the final line break; trim to match as_text.
+        None => String::from_utf8_lossy(header.raw_value())
+            .trim()
+            .to_owned(),
+    };
+    charset::decode_rfc2047(&raw)
 }
 
 fn part_text(part: &MessagePart) -> String {
