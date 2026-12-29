@@ -82,10 +82,19 @@ pub enum InitialPhase {
     ThreadMetadata,
 }
 
-// ADR 0010: `threads.get(format=metadata)` is budgeted at ≤40 of the
-// 6,000-units/min ceiling; pacing keeps a sustained run inside ~40% of it
-// and lets the quota-aware retry backpressure be the hard limiter.
-const METADATA_PACE: Duration = Duration::from_secs(1);
+// ADR 0011: `threads.get(format=metadata)` is budgeted at ≤40 of the
+// 6,000-units/min ceiling, and phase C is two-tier. C0 bursts the head of
+// the list (first list page 50 + prefetch lookahead ~5) back-to-back at
+// ~250 ms pacing: the burst alone is 55 × 40 = 2,200 units, leaving
+// ≥3,600 units/min headroom for user actions. But C1 starts immediately
+// after the burst and ~45 more calls land by t+60 s (~4,000 units in the
+// first minute, headroom ~2,000), and the burst's instantaneous rate
+// (~244 calls/min) exceeds the ceiling rate (6,000 units/min ÷ 40).
+// Only the minute-total budget plus the quota-aware retry protect the
+// window; the retry is the hard limiter.
+const C0_BURST_SIZE: usize = 55;
+const C0_PACE: Duration = Duration::from_millis(250);
+const C1_PACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressEvent {
@@ -185,6 +194,7 @@ pub struct InitialSync<'a, A: GmailApi> {
     query: &'a str,
     page_size: u32,
     metadata_pace: Duration,
+    burst_pace: Duration,
     sink: &'a dyn ProgressSink,
 }
 
@@ -201,7 +211,8 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
             account_id,
             query: "",
             page_size: DEFAULT_PAGE_SIZE,
-            metadata_pace: METADATA_PACE,
+            metadata_pace: C1_PACE,
+            burst_pace: C0_PACE,
             sink,
         }
     }
@@ -218,6 +229,11 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
 
     pub fn with_metadata_pace(mut self, pace: Duration) -> Self {
         self.metadata_pace = pace;
+        self
+    }
+
+    pub fn with_burst_pace(mut self, pace: Duration) -> Self {
+        self.burst_pace = pace;
         self
     }
 
@@ -294,6 +310,7 @@ impl<'a, A: GmailApi> InitialSync<'a, A> {
                 account_id,
                 self.conn,
                 self.metadata_pace,
+                self.burst_pace,
                 history_id.as_deref(),
                 &cursor,
             )
@@ -525,16 +542,23 @@ fn has_undated_threads(conn: &Connection, account_id: &str) -> Result<bool, Sync
     Ok(undated > 0)
 }
 
-/// ADR 0010 phase C: `threads.get(format=metadata)` per undated thread in
+/// ADR 0011 phase C: `threads.get(format=metadata)` per undated thread in
 /// list order. Rows gain their date immediately, so the list fills
 /// top-down and an interrupted run resumes by simply re-querying the
-/// undated set. Metadata upserts never touch cached bodies.
+/// undated set. Metadata upserts never touch cached bodies. The C0 burst
+/// tier is keyed to the absolute list position (`sync_order <
+/// C0_BURST_SIZE`), so a resume after a crash mid-burst bursts only the
+/// remaining head of the list instead of the next 55 undated threads; the
+/// remainder runs at the C1 background pace, with the quota-aware retry as
+/// the hard limiter.
+#[allow(clippy::too_many_arguments)]
 async fn run_phase_c<A: GmailApi>(
     api: &A,
     sink: &dyn ProgressSink,
     account_id: &str,
     conn: &mut Connection,
-    pace: Duration,
+    background_pace: Duration,
+    burst_pace: Duration,
     history_id: Option<&str>,
     cursor: &InitialCursor,
 ) -> Result<u64, SyncError> {
@@ -542,17 +566,19 @@ async fn run_phase_c<A: GmailApi>(
     // Snapshot the undated set once: iterating a fixed list terminates even
     // when a fetch yields no date (empty thread, message without
     // internalDate), which a re-queried undated set would loop on forever.
-    let undated_ids: Vec<String> = {
+    let undated: Vec<(String, i64)> = {
         let mut stmt = conn.prepare(
-            "SELECT provider_thread_id FROM threads
+            "SELECT provider_thread_id, sync_order FROM threads
              WHERE account_id = ?1 AND latest_date_ms = 0
              ORDER BY sync_order ASC",
         )?;
-        let rows = stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
-        let mut undated_ids = Vec::new();
+        let rows = stmt.query_map(params![account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut undated = Vec::new();
         for row in rows {
             match row {
-                Ok(provider_thread_id) => undated_ids.push(provider_thread_id),
+                Ok(entry) => undated.push(entry),
                 // Silently dropping a row would strand a thread with no date
                 // and no order until the next full resync, so surface it.
                 Err(err) => tracing::warn!(
@@ -562,9 +588,9 @@ async fn run_phase_c<A: GmailApi>(
                 ),
             }
         }
-        undated_ids
+        undated
     };
-    let total_estimate = undated_ids.len() as u64;
+    let total_estimate = undated.len() as u64;
     sink.on_progress(ProgressEvent {
         phase: InitialPhase::ThreadMetadata,
         fetched: 0,
@@ -572,12 +598,21 @@ async fn run_phase_c<A: GmailApi>(
     });
     let policy = QuotaRetryPolicy::default();
     let mut fetched = 0u64;
-    for provider_thread_id in undated_ids {
-        if fetched > 0 {
+    for (index, (provider_thread_id, sync_order)) in undated.iter().enumerate() {
+        if index > 0 {
+            // Tier by absolute list position, not by position in the
+            // re-queried snapshot: after a mid-burst crash the snapshot
+            // starts mid-list, and indexing it would burst the next 55
+            // undated threads (deep-tail included) at the burst rate.
+            let pace = if *sync_order < C0_BURST_SIZE as i64 {
+                burst_pace
+            } else {
+                background_pace
+            };
             tokio::time::sleep(pace).await;
         }
         let thread = match with_quota_retry(&policy, || {
-            api.get_thread(&provider_thread_id, MessageFormat::Metadata)
+            api.get_thread(provider_thread_id, MessageFormat::Metadata)
         })
         .await
         {
@@ -1009,4 +1044,16 @@ fn find_header(headers: &[MessageHeader], name: &str) -> Option<String> {
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case(name))
         .map(|h| h.value.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_constants_match_adr_0011() {
+        assert_eq!(C0_BURST_SIZE, 55);
+        assert_eq!(C0_PACE, Duration::from_millis(250));
+        assert_eq!(C1_PACE, Duration::from_secs(1));
+    }
 }

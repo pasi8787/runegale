@@ -35,10 +35,12 @@ struct FakeState {
     threads: HashMap<String, Thread>,
     thread_ids: Vec<String>,
     fail_list_on_call: Option<usize>,
+    fail_get_on_call: Option<usize>,
     repeat_page_token: Option<String>,
     not_found_gets: Vec<String>,
     list_calls: usize,
     get_calls: Vec<String>,
+    get_call_stamps: Vec<std::time::Instant>,
     history_calls: usize,
 }
 
@@ -97,6 +99,11 @@ impl FakeGmailApi {
         self
     }
 
+    fn fail_get_on_call(mut self, n: usize) -> Self {
+        self.state.get_mut().unwrap().fail_get_on_call = Some(n);
+        self
+    }
+
     fn repeat_page_token(mut self, token: &str) -> Self {
         self.state.get_mut().unwrap().repeat_page_token = Some((*token).to_owned());
         self
@@ -112,7 +119,9 @@ impl FakeGmailApi {
     }
 
     fn clear_failures(&self) {
-        self.state.lock().unwrap().fail_list_on_call = None;
+        let mut st = self.state.lock().unwrap();
+        st.fail_list_on_call = None;
+        st.fail_get_on_call = None;
     }
 
     fn list_call_count(&self) -> usize {
@@ -121,6 +130,26 @@ impl FakeGmailApi {
 
     fn get_call_log(&self) -> Vec<String> {
         self.state.lock().unwrap().get_calls.clone()
+    }
+
+    /// Gaps between successive get_thread calls, measured from the first call.
+    fn get_call_gaps_ms(&self) -> Vec<u128> {
+        let stamps = self.state.lock().unwrap().get_call_stamps.clone();
+        stamps
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]).as_millis())
+            .collect()
+    }
+
+    /// Gaps between successive get_thread calls within the call window
+    /// `[start, end)`, so a resumed run can be profiled without the gap that
+    /// spans the relaunch.
+    fn get_call_gaps_ms_in_range(&self, start: usize, end: usize) -> Vec<u128> {
+        let stamps = self.state.lock().unwrap().get_call_stamps.clone();
+        stamps[start..end]
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]).as_millis())
+            .collect()
     }
 
     fn history_call_count(&self) -> usize {
@@ -189,6 +218,10 @@ impl GmailApi for FakeGmailApi {
     async fn get_thread(&self, id: &str, _format: MessageFormat) -> Result<Thread, ApiError> {
         let mut st = self.state.lock().unwrap();
         st.get_calls.push((*id).to_owned());
+        st.get_call_stamps.push(std::time::Instant::now());
+        if st.fail_get_on_call == Some(st.get_calls.len()) {
+            return Err(network_error());
+        }
         if st.not_found_gets.iter().any(|gone| gone == id) {
             let mut params = BTreeMap::new();
             params.insert("resource".to_owned(), "thread".to_owned());
@@ -1567,6 +1600,184 @@ async fn phase_c_tolerates_threads_deleted_server_side() {
         fake.get_call_log(),
         vec!["t1".to_owned(), "t2".to_owned()],
         "a server-side deletion must converge, not re-fetch on every start"
+    );
+}
+
+fn seed_dated_threads(fake: FakeGmailApi, count: usize) -> (FakeGmailApi, Vec<String>) {
+    let ids: Vec<String> = (1..=count).map(|i| format!("t{i:03}")).collect();
+    let mut fake = fake;
+    for (index, id) in ids.iter().enumerate() {
+        let message = headered_msg(
+            &format!("m{index}"),
+            id,
+            "Subject",
+            "snippet",
+            "1700000001000",
+        );
+        fake = fake.with_thread(thread_with(id, vec![message]));
+    }
+    (fake, ids)
+}
+
+#[tokio::test]
+async fn phase_c_bursts_the_head_of_the_list_and_paces_the_rest() {
+    // ADR 0011: C0 bursts the ~55 head threads at the fast pace; C1 paces
+    // the remainder at the budgeted background rate. With 60 threads and
+    // distinct paces the gap profile must show exactly 60 - 55 slow gaps.
+    let mut db = setup();
+    let sink = NullSink;
+    let (fake, _ids) = seed_dated_threads(FakeGmailApi::new().with_profile("history-42", 60), 60);
+    let burst_pace = std::time::Duration::from_millis(15);
+    let background_pace = std::time::Duration::from_millis(300);
+
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_burst_pace(burst_pace)
+            .with_metadata_pace(background_pace);
+        sync.run().await.expect("sync should succeed");
+    }
+
+    let log = fake.get_call_log();
+    assert_eq!(log.len(), 60, "both tiers must enrich every thread");
+    assert!(
+        log.windows(2).all(|pair| pair[0] < pair[1]),
+        "the burst must fill top-down before the background tier"
+    );
+    let gaps = fake.get_call_gaps_ms();
+    let slow_gaps = gaps.iter().filter(|gap| **gap >= 150).count();
+    assert_eq!(
+        slow_gaps,
+        60 - 55,
+        "exactly the tail beyond the 55-thread burst must run at the background pace; gaps: {gaps:?}"
+    );
+    let fast_gaps = gaps.iter().filter(|gap| **gap < 150).count();
+    assert_eq!(
+        fast_gaps, 54,
+        "burst-internal gaps must stay at the burst pace"
+    );
+}
+
+#[tokio::test]
+async fn phase_c_crash_mid_burst_resumes_from_the_undated_set() {
+    let mut db = setup();
+    let sink = NullSink;
+    let (fake, ids) = seed_dated_threads(FakeGmailApi::new().with_profile("history-42", 60), 60);
+
+    // Distinct paces so the resume's gap profile exposes which threads run
+    // at the burst rate versus the background rate.
+    let burst_pace = std::time::Duration::from_millis(15);
+    let background_pace = std::time::Duration::from_millis(300);
+
+    // Crash on the 30th get call, mid-burst: threads 0..=28 are dated.
+    let fake = fake.fail_get_on_call(30);
+    let result = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_burst_pace(burst_pace)
+            .with_metadata_pace(background_pace);
+        sync.run().await
+    };
+    assert!(result.is_err(), "a mid-burst failure must fail the run");
+    let log_after_crash = fake.get_call_log();
+    assert_eq!(
+        log_after_crash.len(),
+        30,
+        "the failing 30th call is logged too"
+    );
+    assert_eq!(
+        &log_after_crash[..],
+        &ids[..30],
+        "the crash prefix must be exactly the first 30 threads in sync_order"
+    );
+    let dated = count_rows(
+        &db.conn,
+        "SELECT COUNT(*) FROM threads WHERE account_id = ?1 AND latest_date_ms > 0",
+    );
+    assert_eq!(
+        dated, 29,
+        "threads fetched before the crash keep their dates"
+    );
+
+    let calls_before_resume = log_after_crash.len();
+    fake.clear_failures();
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_burst_pace(burst_pace)
+            .with_metadata_pace(background_pace);
+        sync.run().await.expect("resume should succeed")
+    };
+    assert_eq!(report.threads_indexed, 60);
+    let log = fake.get_call_log();
+    assert_eq!(
+        log.len() - calls_before_resume,
+        31,
+        "the resume must fetch only the still-undated set"
+    );
+    assert_eq!(
+        &log[calls_before_resume..],
+        &ids[29..],
+        "the resume must continue head-first from the persisted sync_order, never re-fetching the dated prefix"
+    );
+    // The C0 tier keys to the absolute list position, so the resume bursts
+    // only the remaining head (sync_order 29..=54) at the burst pace and
+    // paces the tail (sync_order 55..=59) at the background rate — not the
+    // next 55 of the re-queried undated set.
+    let gaps = fake.get_call_gaps_ms_in_range(calls_before_resume, log.len());
+    let fast_gaps = gaps.iter().filter(|gap| **gap < 150).count();
+    let slow_gaps = gaps.iter().filter(|gap| **gap >= 150).count();
+    assert_eq!(
+        fast_gaps, 25,
+        "only the remaining head gaps (sync_order 29..=54) may run at burst pace; gaps: {gaps:?}"
+    );
+    assert_eq!(
+        slow_gaps, 5,
+        "the tail beyond the 55-thread burst head must run at background pace; gaps: {gaps:?}"
+    );
+    let dated = count_rows(
+        &db.conn,
+        "SELECT COUNT(*) FROM threads WHERE account_id = ?1 AND latest_date_ms > 0",
+    );
+    assert_eq!(dated, 60, "the resumed run must complete the enrichment");
+}
+
+#[tokio::test]
+async fn phase_c_two_tier_completion_keeps_the_metadata_done_marker() {
+    let mut db = setup();
+    let sink = NullSink;
+    let (fake, _ids) = seed_dated_threads(FakeGmailApi::new().with_profile("history-42", 60), 60);
+
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_burst_pace(std::time::Duration::ZERO)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("sync should succeed");
+    }
+    let progress: String = db
+        .conn
+        .query_row(
+            "SELECT progress_json FROM sync_state WHERE account_id = ?1",
+            params![ACCOUNT_ID],
+            |r| r.get(0),
+        )
+        .expect("progress row");
+    assert_eq!(
+        progress, r#"{"phase":"initial","stage":"done","metadata_done":true}"#,
+        "a completed two-tier phase C must mark the metadata pass done"
+    );
+    let cursor = read_cursor(&db.conn, ACCOUNT_ID).expect("cursor persisted");
+    assert!(cursor.completed);
+
+    // The marker keeps the heal one-shot: a later run must fetch nothing.
+    let calls_after_first_run = fake.get_call_log().len();
+    {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_burst_pace(std::time::Duration::ZERO)
+            .with_metadata_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("second run must succeed");
+    }
+    assert_eq!(
+        fake.get_call_log().len(),
+        calls_after_first_run,
+        "the marker must survive completion so the heal never re-triggers"
     );
 }
 
