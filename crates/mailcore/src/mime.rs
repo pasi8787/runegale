@@ -88,7 +88,9 @@ impl ParsedMessage {
 /// accepts several truncated or header-less forms, so completeness is checked
 /// separately (see [`is_complete`]).
 pub fn parse_message(raw: &[u8]) -> ParsedMessage {
-    let unfolded = unfold_content_type_fields(raw);
+    let Some(unfolded) = unfold_content_type_fields(raw) else {
+        return ParsedMessage::failed();
+    };
     let Some(message) = MessageParser::new().parse(&unfolded) else {
         return ParsedMessage::failed();
     };
@@ -186,7 +188,10 @@ fn unfold_line_folds(value: &[u8]) -> Vec<u8> {
 // are scanned: a block ends at a blank line or a boundary delimiter, so
 // header-like text inside a body (e.g. a `Content-Type: fake` line in a
 // text/plain body) is copied verbatim instead of being folded away.
-fn unfold_content_type_fields(raw: &[u8]) -> Cow<'_, [u8]> {
+// Returns `None` — the message fails closed — for the one shape mail-parser
+// collapses without a flag: a header block ending directly at its declared
+// boundary; see the check in the loop.
+fn unfold_content_type_fields(raw: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut unfolded = Vec::with_capacity(raw.len());
     // Open multipart boundaries, innermost last: a part's header block only
     // starts after one of these delimiters, which is what keeps body text
@@ -201,17 +206,17 @@ fn unfold_content_type_fields(raw: &[u8]) -> Cow<'_, [u8]> {
     while pos < raw.len() {
         let line_end = line_end(raw, pos);
         let line = &raw[pos..line_end];
-        // A header block can end directly at its declared boundary when no
-        // blank line separates the fields from the delimiter. As with a
-        // blank-line end, the declared boundary then opens the nested body,
-        // so push it onto the open stack before delimiter matching;
-        // otherwise later delimiters go unrecognized, the nested part's
-        // header block never reopens, and its folded Content-Type stays
-        // folded.
+        // A header block ending directly at its declared boundary — no blank
+        // line in between — is ambiguous: mail-parser skips the delimiter as
+        // a malformed field and keeps the header block open, so the nested
+        // structure collapses into the enclosing part (delimiters leak into
+        // bodies, later parts' headers get absorbed) without flagging a
+        // problem. Reject instead of parsing a guess. Keying off the declared
+        // boundary rather than the open stack also catches the shape in the
+        // root block, where no boundary is open yet.
         if let Some(boundary) = &declared {
             if boundary_delimiter(line, std::slice::from_ref(boundary)).is_some() {
-                open.push(boundary.clone());
-                declared = None;
+                return None;
             }
         }
         if let Some((boundary, closing)) = boundary_delimiter(line, &open) {
@@ -256,9 +261,9 @@ fn unfold_content_type_fields(raw: &[u8]) -> Cow<'_, [u8]> {
         pos = line_end;
     }
     if unfolded.as_slice() == raw {
-        Cow::Borrowed(raw)
+        Some(Cow::Borrowed(raw))
     } else {
-        Cow::Owned(unfolded)
+        Some(Cow::Owned(unfolded))
     }
 }
 

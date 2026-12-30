@@ -330,21 +330,48 @@ fn header_like_body_lines_survive_unfolding() {
 }
 
 #[test]
-fn boundary_delimiter_without_blank_line_reopens_header_blocks() {
-    // Regression: a header block can end directly at its declared boundary
-    // when no blank line separates the fields from the delimiter. Unfolding
-    // missed that delimiter, so the open stack never received the inner
-    // boundary: the later `--INNER` delimiter went unrecognized, the nested
-    // part's header block never reopened, and its folded Content-Type stayed
-    // folded.
+fn boundary_delimiter_without_blank_line_fails_closed() {
+    // A header block that ends directly at its declared boundary — no blank
+    // line in between — is ambiguous: mail-parser skips the delimiter as a
+    // malformed field and keeps the header block open, collapsing the nested
+    // structure without flagging a problem. Fail closed instead of parsing a
+    // guess.
     let raw = b"Content-Type: multipart/mixed; boundary=\"OUTER\"\r\n\r\n--OUTER\r\nContent-Type: multipart/alternative; boundary=\"INNER\"\r\n--INNER\r\nContent-Type: text/plain\r\n\r\none\r\n--INNER\r\nContent-Type: text/\r\n html; charset=utf-8\r\n\r\n<html>body</html>\r\n--INNER--\r\n--OUTER--\r\n";
     let message = parse_message(raw);
-    assert_eq!(message.status, ParseStatus::Parsed);
-    let part = message.parts.first().expect("one part");
-    assert_eq!(
-        part.text(),
-        "one\r\n--INNER\r\nContent-Type: text/ html; charset=utf-8\r\n\r\n<html>body</html>\r\n--INNER--"
-    );
+    assert_eq!(message.status, ParseStatus::Failed);
+    assert!(message.parts.is_empty());
+    assert!(message.plain.is_none());
+    assert!(message.html.is_none());
+}
+
+#[test]
+fn nested_multipart_probe_shape_fails_closed() {
+    // The full probe shape: the inner alternative part's header block ends at
+    // `--INNER` with no blank line, and the plain part's body has no blank
+    // line either, so `body one` gets absorbed into the header block and
+    // `--INNER--` would leak into the html body. Both ambiguity directions —
+    // delimiter leakage and header absorption — must fail closed instead of
+    // parsing into a collapsed structure.
+    let raw = b"Content-Type: multipart/mixed; boundary=\"OUTER\"\r\n\r\n--OUTER\r\nContent-Type: multipart/alternative; boundary=\"INNER\"\r\n--INNER\r\nContent-Type: text/plain\r\nbody one\r\n--INNER\r\nContent-Type: text/\r\n html\r\n\r\n<p>hi</p>\r\n--INNER--\r\n--OUTER--\r\n";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Failed);
+    assert!(message.parts.is_empty());
+    assert!(message.plain.is_none());
+    assert!(message.html.is_none());
+}
+
+#[test]
+fn root_boundary_delimiter_without_blank_line_fails_closed() {
+    // The same ambiguous shape at the root: the root's own Content-Type
+    // declares the boundary and the delimiter follows with no blank line.
+    // The check keys off the declared boundary rather than the open stack,
+    // so the root block is caught even though no boundary is open yet.
+    let raw = b"Content-Type: multipart/mixed; boundary=\"OUTER\"\r\n--OUTER\r\nContent-Type: text/plain\r\n\r\nbody\r\n--OUTER--\r\n";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Failed);
+    assert!(message.parts.is_empty());
+    assert!(message.plain.is_none());
+    assert!(message.html.is_none());
 }
 
 #[test]
