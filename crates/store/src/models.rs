@@ -179,14 +179,14 @@ pub struct PartRecord {
     pub file_name: Option<String>,
 }
 
-/// One message of a thread with its stored raw MIME and decoded parts
-/// (#69): the reading pane needs messages, bodies, and attachment metadata
-/// in a single store read, newest first.
+/// One message of a thread with its stored raw MIME (#69): the reading pane
+/// needs messages and bodies in a single store read, newest first. Bodies
+/// and attachments are re-parsed from `raw`, so decoded part rows are not
+/// part of this read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadMessage {
     pub summary: MessageSummary,
     pub raw: Option<Vec<u8>>,
-    pub parts: Vec<PartRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

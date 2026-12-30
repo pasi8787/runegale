@@ -580,7 +580,7 @@ fn part_and_label_repos_round_trip() {
     assert_eq!(state.progress_json, "{}");
 }
 #[test]
-fn thread_get_returns_messages_and_parts_newest_first() {
+fn thread_get_returns_messages_newest_first() {
     let (_db, conn) = setup();
     seed_account(&conn, "acc-1");
     seed_thread(&conn, "acc-1", "thr-1", 3_000);
@@ -604,49 +604,9 @@ fn thread_get_returns_messages_and_parts_newest_first() {
         )
         .expect("seed full message")
     };
-    let old_id = seed_full_message("gmsg-old", 1_000, "thr-1");
+    seed_full_message("gmsg-old", 1_000, "thr-1");
     let new_id = seed_full_message("gmsg-new", 3_000, "thr-1");
     let other_id = seed_full_message("gmsg-other", 9_000, "thr-other");
-
-    PartRepo::upsert(
-        &conn,
-        &PartRecord {
-            id: "part-old".to_string(),
-            message_id: old_id.to_string(),
-            mime_type: "text/plain".to_string(),
-            part_order: 0,
-            body: "old body".to_string(),
-            is_attachment: false,
-            file_name: None,
-        },
-    )
-    .expect("upsert old part");
-    PartRepo::upsert(
-        &conn,
-        &PartRecord {
-            id: "part-new-html".to_string(),
-            message_id: new_id.to_string(),
-            mime_type: "text/html".to_string(),
-            part_order: 0,
-            body: "<p>new body</p>".to_string(),
-            is_attachment: false,
-            file_name: None,
-        },
-    )
-    .expect("upsert new html part");
-    PartRepo::upsert(
-        &conn,
-        &PartRecord {
-            id: "part-new-att".to_string(),
-            message_id: new_id.to_string(),
-            mime_type: "image/png".to_string(),
-            part_order: 1,
-            body: String::new(),
-            is_attachment: true,
-            file_name: Some("logo.png".to_string()),
-        },
-    )
-    .expect("upsert new attachment part");
 
     let messages =
         MessageRepo::list_full_by_thread(&conn, "acc-1", "prov-thr-1").expect("list full thread");
@@ -664,14 +624,7 @@ fn thread_get_returns_messages_and_parts_newest_first() {
     assert_eq!(messages[0].summary.date_ms, 3_000);
     assert_eq!(messages[1].summary.date_ms, 1_000);
 
-    let new_parts = &messages[0].parts;
-    assert_eq!(new_parts.len(), 2);
-    assert_eq!(new_parts[0].body, "<p>new body</p>");
-    assert!(!new_parts[0].is_attachment);
-    assert_eq!(new_parts[1].file_name.as_deref(), Some("logo.png"));
-    assert!(new_parts[1].is_attachment);
-    assert_eq!(messages[1].parts.len(), 1);
-    assert_eq!(messages[1].parts[0].body, "old body");
+    assert_eq!(messages[1].summary.date_ms, 1_000);
     assert_ne!(other_id, new_id);
 
     let foreign =

@@ -415,9 +415,9 @@ impl MessageRepo {
     }
 
     /// Thread contents for the reading pane (#69): every message with its
-    /// stored raw MIME and decoded parts, newest first. Parts are fetched
-    /// per message in `part_order` order; a thread's message count is small
-    /// enough that the extra queries stay cheap.
+    /// stored raw MIME, newest first. The DTO layer re-parses `raw` for
+    /// bodies and attachments, so part rows are not fetched here; they were
+    /// a dead per-message query.
     pub fn list_full_by_thread(
         conn: &Connection,
         account_id: &str,
@@ -444,12 +444,7 @@ impl MessageRepo {
                 params![summary.id],
                 |row| row.get::<_, Option<Vec<u8>>>(0),
             )?;
-            let parts = PartRepo::list_by_message(conn, summary.id)?;
-            out.push(ThreadMessage {
-                summary,
-                raw,
-                parts,
-            });
+            out.push(ThreadMessage { summary, raw });
         }
         Ok(out)
     }
