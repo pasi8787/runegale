@@ -1,0 +1,183 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
+import type { ThreadMessageDto } from "../../ipc/client";
+import { getThread } from "../../ipc/client";
+import { ReadingPane } from "./ReadingPane";
+
+vi.mock("../../ipc/client", () => ({
+  getThread: vi.fn(),
+  asAccountError: (error: unknown) => {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      "message" in error
+    ) {
+      return error as { code: string; message: string };
+    }
+    return { code: "unknown", message: String(error) };
+  },
+}));
+
+function makeMessage(
+  overrides: Partial<ThreadMessageDto> & { id: string },
+): ThreadMessageDto {
+  return {
+    senders: ["alice@example.com"],
+    recipients: ["bob@example.com"],
+    subject: `Subject ${overrides.id}`,
+    date_ms: 1_700_000_000_000,
+    snippet: "snippet",
+    status: "parsed",
+    body_html: "<p>hello</p>",
+    body_plain: null,
+    inline_images: [],
+    attachments: [],
+    raw_text: null,
+    ...overrides,
+  };
+}
+
+function renderPane(messages: ThreadMessageDto[]) {
+  vi.mocked(getThread).mockResolvedValue(messages);
+  return render(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+}
+
+describe("ReadingPane", () => {
+  beforeEach(() => {
+    vi.mocked(getThread).mockReset();
+  });
+
+  afterEach(cleanup);
+
+  it("messages_render_newest_first", async () => {
+    renderPane([
+      makeMessage({ id: "msg-new", date_ms: 3_000 }),
+      makeMessage({ id: "msg-mid", date_ms: 2_000 }),
+      makeMessage({ id: "msg-old", date_ms: 1_000 }),
+    ]);
+    const articles = await screen.findAllByTestId("message");
+    expect(articles.map((article) => article.dataset.messageId)).toEqual([
+      "msg-new",
+      "msg-mid",
+      "msg-old",
+    ]);
+  });
+
+  it("iframe_sandbox_forbids_scripts_forms_and_same_origin", async () => {
+    renderPane([makeMessage({ id: "msg-1" })]);
+    const frame = await screen.findByTestId("message-frame");
+    expect(frame.hasAttribute("sandbox")).toBe(true);
+    const sandbox = frame.getAttribute("sandbox") ?? "";
+    expect(sandbox).not.toContain("allow-scripts");
+    expect(sandbox).not.toContain("allow-forms");
+    expect(sandbox).not.toContain("allow-same-origin");
+  });
+
+  it("frame_csp_blocks_all_network_by_default", async () => {
+    renderPane([makeMessage({ id: "msg-1" })]);
+    const frame = await screen.findByTestId("message-frame");
+    const srcdoc = frame.getAttribute("srcdoc") ?? "";
+    // default-src 'none' is the whole story: no scheme is reachable unless
+    // a later directive re-admits it, and none of them do.
+    expect(srcdoc).toContain('http-equiv="Content-Security-Policy"');
+    expect(srcdoc).toContain(
+      'content="default-src \'none\'; img-src data: blob:; style-src \'unsafe-inline\'"',
+    );
+    expect(srcdoc).not.toContain("default-src *");
+    expect(srcdoc).not.toContain("http:");
+    expect(srcdoc).not.toContain("https:");
+  });
+
+  it("cid_image_resolved_from_local_part", async () => {
+    renderPane([
+      makeMessage({
+        id: "msg-1",
+        body_html: '<p><img src="__runegale_cid_0__" alt="logo"></p>',
+        inline_images: [
+          {
+            token: "__runegale_cid_0__",
+            data_url: "data:image/png;base64;iVBORw0KGgo=",
+          },
+        ],
+      }),
+    ]);
+    const frame = await screen.findByTestId("message-frame");
+    const srcdoc = frame.getAttribute("srcdoc") ?? "";
+    expect(srcdoc).toContain('src="data:image/png;base64;iVBORw0KGgo="');
+    expect(srcdoc).not.toContain("__runegale_cid_0__");
+    expect(srcdoc).not.toContain("cid:");
+  });
+
+  it("failed_parse_shows_fallback_with_raw_view_option", async () => {
+    renderPane([
+      makeMessage({
+        id: "msg-1",
+        status: "failed",
+        body_html: null,
+        raw_text: "From: alice@example.com\r\n\r\nraw body",
+      }),
+    ]);
+    const fallback = await screen.findByTestId("message-fallback");
+    expect(fallback.textContent).toContain(t("common.message_parse_failed"));
+    expect(screen.queryByTestId("message-raw")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("message-raw-toggle"));
+    const raw = screen.getByTestId("message-raw");
+    expect(raw.textContent).toBe("From: alice@example.com\r\n\r\nraw body");
+
+    fireEvent.click(screen.getByTestId("message-raw-toggle"));
+    expect(screen.queryByTestId("message-raw")).toBeNull();
+  });
+
+  it("attachment_chips_show_metadata_only", async () => {
+    renderPane([
+      makeMessage({
+        id: "msg-1",
+        body_html: "<p>secret body text</p>",
+        attachments: [
+          { file_name: "logo.png", mime_type: "image/png", size_bytes: 2048 },
+          { file_name: null, mime_type: "application/pdf", size_bytes: 512 },
+        ],
+      }),
+    ]);
+    const chips = await screen.findAllByTestId("attachment-chip");
+    expect(chips).toHaveLength(2);
+    expect(chips[0].textContent).toContain("logo.png");
+    expect(chips[0].textContent).toContain("image/png");
+    expect(chips[0].textContent).toContain("2.0 KB");
+    expect(chips[1].textContent).toContain(t("common.attachment_unnamed"));
+    expect(chips[1].textContent).toContain("application/pdf");
+    for (const chip of chips) {
+      expect(chip.textContent).not.toContain("secret body text");
+    }
+  });
+
+  it("pending_and_no_body_states_show_their_notes", async () => {
+    renderPane([
+      makeMessage({ id: "msg-pending", status: "pending", body_html: null }),
+      makeMessage({ id: "msg-nobody", status: "no_body", body_html: null }),
+    ]);
+    expect(await screen.findByTestId("message-pending")).toBeTruthy();
+    expect(screen.getByTestId("message-no-body")).toBeTruthy();
+  });
+
+  it("fetch_error_surfaces_with_a_retry_that_refetches", async () => {
+    vi.mocked(getThread).mockRejectedValue({ code: "boom", message: "failed" });
+    render(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+    const error = await screen.findByTestId("reading-pane-error");
+    expect(error.textContent).toContain("boom");
+
+    vi.mocked(getThread).mockResolvedValue([makeMessage({ id: "msg-1" })]);
+    fireEvent.click(screen.getByTestId("reading-pane-retry"));
+    await screen.findByTestId("message-frame");
+    await waitFor(() => expect(getThread).toHaveBeenCalledTimes(2));
+  });
+
+  it("renders_nothing_without_a_selected_thread", () => {
+    render(<ReadingPane accountId="acc-1" threadId={null} />);
+    expect(screen.queryByTestId("message")).toBeNull();
+    expect(getThread).not.toHaveBeenCalled();
+  });
+});

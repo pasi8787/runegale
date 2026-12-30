@@ -89,6 +89,44 @@ export function prefetchThreadBodies(
   return invoke("thread_prefetch", { accountId, providerThreadIds });
 }
 
+export interface InlineImageDto {
+  token: string;
+  data_url: string;
+}
+
+export interface AttachmentDto {
+  file_name: string | null;
+  mime_type: string;
+  size_bytes: number;
+}
+
+export type ThreadMessageStatus = "parsed" | "failed" | "pending" | "no_body";
+
+export interface ThreadMessageDto {
+  id: string;
+  senders: string[];
+  recipients: string[];
+  subject: string;
+  date_ms: number;
+  snippet: string;
+  status: ThreadMessageStatus;
+  body_html: string | null;
+  body_plain: string | null;
+  inline_images: InlineImageDto[];
+  attachments: AttachmentDto[];
+  raw_text: string | null;
+}
+
+export function getThread(
+  accountId: string,
+  providerThreadId: string,
+): Promise<ThreadMessageDto[]> {
+  return invoke<ThreadMessageDto[]>("thread_get", {
+    accountId,
+    threadId: providerThreadId,
+  });
+}
+
 export interface ThreadListItem {
   id: string;
   provider_thread_id: string;

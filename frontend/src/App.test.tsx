@@ -21,6 +21,7 @@ beforeAll(() => {
 vi.mock("./ipc/client", () => ({
   listAccounts: vi.fn(),
   addGmailAccount: vi.fn(),
+  getThread: vi.fn(),
   listThreads: vi.fn(),
   prefetchThreadBodies: vi.fn(),
   reconnectAccount: vi.fn(),
@@ -42,6 +43,7 @@ vi.mock("./ipc/client", () => ({
 
 import {
   addGmailAccount,
+  getThread,
   listAccounts,
   listThreads,
   prefetchThreadBodies,
@@ -82,6 +84,7 @@ describe("App", () => {
   beforeEach(() => {
     vi.mocked(listAccounts).mockReset();
     vi.mocked(addGmailAccount).mockReset();
+    vi.mocked(getThread).mockReset();
     vi.mocked(listThreads).mockReset();
     vi.mocked(prefetchThreadBodies).mockReset();
     vi.mocked(reconnectAccount).mockReset();
@@ -92,6 +95,7 @@ describe("App", () => {
     vi.mocked(onSyncProgress).mockResolvedValue(() => {});
     vi.mocked(onAccountStatus).mockResolvedValue(() => {});
     vi.mocked(listAccounts).mockResolvedValue([]);
+    vi.mocked(getThread).mockResolvedValue([]);
     vi.mocked(listThreads).mockResolvedValue({ items: [], next_cursor: null });
     vi.mocked(prefetchThreadBodies).mockResolvedValue({
       entries: [],

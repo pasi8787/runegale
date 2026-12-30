@@ -20,6 +20,7 @@ import {
 } from "./ipc/client";
 import { collectThreadIds, createThreadPrefetch } from "./prefetch";
 import { createProgressRefresh } from "./progressRefresh";
+import { ReadingPane } from "./panes/readingpane/ReadingPane";
 import { ThreadList } from "./panes/threadlist/ThreadList";
 import { AccountError as AccountErrorView } from "./states/AccountError";
 import { NoAccounts } from "./states/NoAccounts";
@@ -483,7 +484,14 @@ export function App() {
             />
           )}
         </section>
-        <main data-testid="reading-pane" style={paneStyle} />
+        <main data-testid="reading-pane" style={paneStyle}>
+          {activeAccountId !== undefined && (
+            <ReadingPane
+              accountId={activeAccountId}
+              threadId={selectedThreadId}
+            />
+          )}
+        </main>
       </div>
     </div>
   );

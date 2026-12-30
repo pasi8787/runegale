@@ -1,0 +1,260 @@
+import { useCallback, useEffect, useState } from "react";
+import type { CSSProperties } from "react";
+import { t } from "../../i18n";
+import {
+  asAccountError,
+  getThread,
+  type AccountError,
+  type InlineImageDto,
+  type ThreadMessageDto,
+} from "../../ipc/client";
+
+const paneStyle: CSSProperties = {
+  height: "100%",
+  overflowY: "auto",
+  padding: 12,
+  boxSizing: "border-box",
+};
+
+const messageStyle: CSSProperties = {
+  borderBottom: "1px solid rgba(128, 128, 128, 0.3)",
+  paddingBottom: 12,
+  marginBottom: 12,
+};
+
+const headerStyle: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 2,
+  marginBottom: 8,
+};
+
+const frameStyle: CSSProperties = {
+  width: "100%",
+  minHeight: 240,
+  border: "none",
+};
+
+// The frame's only content escape hatch is a data: URL; default-src 'none'
+// keeps every other scheme unreachable by construction (ADR-0004).
+export function frameDocument(body: string): string {
+  return `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'" />
+    <style>
+      body { margin: 0; padding: 12px; font-family: system-ui, sans-serif; overflow-wrap: break-word; }
+      img { max-width: 100%; height: auto; }
+    </style>
+  </head>
+  <body>${body}</body>
+</html>`;
+}
+
+export function resolveInlineImages(
+  html: string,
+  images: InlineImageDto[],
+): string {
+  let resolved = html;
+  for (const image of images) {
+    if (image.token === "") continue;
+    resolved = resolved.split(image.token).join(image.data_url);
+  }
+  return resolved;
+}
+
+export function formatAttachmentSize(bytes: number): string {
+  if (bytes < 1024) {
+    return t("common.attachment_size_b", { size: bytes });
+  }
+  if (bytes < 1024 * 1024) {
+    return t("common.attachment_size_kb", { size: (bytes / 1024).toFixed(1) });
+  }
+  return t("common.attachment_size_mb", {
+    size: (bytes / (1024 * 1024)).toFixed(1),
+  });
+}
+
+export interface ReadingPaneProps {
+  accountId: string;
+  // Provider thread id, exactly as the thread list selects it.
+  threadId: string | null;
+}
+
+export function ReadingPane({ accountId, threadId }: ReadingPaneProps) {
+  const [messages, setMessages] = useState<ThreadMessageDto[] | null>(null);
+  const [error, setError] = useState<AccountError | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  const [rawVisible, setRawVisible] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (threadId === null) {
+      setMessages(null);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    setRawVisible({});
+    getThread(accountId, threadId)
+      .then((list) => {
+        if (cancelled) return;
+        setMessages(list);
+        setError(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setMessages(null);
+        setError(asAccountError(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId, threadId, reloadToken]);
+
+  const retry = useCallback(() => {
+    setReloadToken((token) => token + 1);
+  }, []);
+
+  if (threadId === null) return null;
+
+  if (error !== null) {
+    return (
+      <div style={paneStyle}>
+        <p data-testid="reading-pane-error" role="alert">
+          {t("common.reading_pane_error")} {error.code}: {error.message}
+        </p>
+        <button type="button" data-testid="reading-pane-retry" onClick={retry}>
+          {t("common.retry")}
+        </button>
+      </div>
+    );
+  }
+
+  if (messages === null) {
+    return (
+      <div style={paneStyle}>
+        <p data-testid="reading-pane-loading">{t("states.loading")}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div style={paneStyle}>
+      {messages.map((message) => (
+        <MessageCard
+          key={message.id}
+          message={message}
+          rawVisible={rawVisible[message.id] === true}
+          onToggleRaw={() =>
+            setRawVisible((prev) => ({
+              ...prev,
+              [message.id]: !prev[message.id],
+            }))
+          }
+        />
+      ))}
+    </div>
+  );
+}
+
+interface MessageCardProps {
+  message: ThreadMessageDto;
+  rawVisible: boolean;
+  onToggleRaw: () => void;
+}
+
+function MessageCard({ message, rawVisible, onToggleRaw }: MessageCardProps) {
+  return (
+    <article
+      style={messageStyle}
+      data-testid="message"
+      data-message-id={message.id}
+    >
+      <header style={headerStyle}>
+        <strong data-testid="message-subject">
+          {t("common.message_subject", { subject: message.subject })}
+        </strong>
+        <span data-testid="message-from">
+          {t("common.message_from", {
+            senders:
+              message.senders.length > 0
+                ? message.senders.join(", ")
+                : t("common.message_from_placeholder"),
+          })}
+        </span>
+        <span data-testid="message-to">
+          {t("common.message_to", {
+            recipients:
+              message.recipients.length > 0
+                ? message.recipients.join(", ")
+                : t("common.message_to_placeholder"),
+          })}
+        </span>
+        <span data-testid="message-date">
+          {new Date(message.date_ms).toLocaleString()}
+        </span>
+      </header>
+      {message.attachments.length > 0 && (
+        <div
+          data-testid="attachment-chips"
+          aria-label={t("common.message_attachments")}
+        >
+          {message.attachments.map((attachment, index) => (
+            <span key={index} data-testid="attachment-chip">
+              {attachment.file_name ?? t("common.attachment_unnamed")} ·{" "}
+              {attachment.mime_type} · {formatAttachmentSize(attachment.size_bytes)}
+            </span>
+          ))}
+        </div>
+      )}
+      <MessageBody message={message} rawVisible={rawVisible} onToggleRaw={onToggleRaw} />
+    </article>
+  );
+}
+
+function MessageBody({ message, rawVisible, onToggleRaw }: MessageCardProps) {
+  if (message.status === "failed") {
+    return (
+      <div data-testid="message-fallback">
+        <p>{t("common.message_parse_failed")}</p>
+        <button
+          type="button"
+          data-testid="message-raw-toggle"
+          aria-expanded={rawVisible}
+          onClick={onToggleRaw}
+        >
+          {rawVisible
+            ? t("common.message_hide_raw")
+            : t("common.message_show_raw")}
+        </button>
+        {rawVisible && message.raw_text !== null && (
+          <pre data-testid="message-raw">{message.raw_text}</pre>
+        )}
+      </div>
+    );
+  }
+  if (message.status === "pending") {
+    return <p data-testid="message-pending">{t("common.message_pending")}</p>;
+  }
+  if (message.status === "no_body") {
+    return <p data-testid="message-no-body">{t("common.message_no_body")}</p>;
+  }
+  if (message.body_html !== null) {
+    return (
+      <iframe
+        data-testid="message-frame"
+        title={message.subject}
+        sandbox=""
+        srcDoc={frameDocument(
+          resolveInlineImages(message.body_html, message.inline_images),
+        )}
+        style={frameStyle}
+      />
+    );
+  }
+  if (message.body_plain !== null) {
+    return <pre data-testid="message-plain">{message.body_plain}</pre>;
+  }
+  return <p data-testid="message-no-body">{t("common.message_no_body")}</p>;
+}
