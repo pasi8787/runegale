@@ -4,6 +4,26 @@ use std::path::PathBuf;
 use runegale_mailcore::sanitize::{sanitize, REMOTE_IMAGE_PLACEHOLDER};
 
 #[test]
+fn cid_pipeline_invariants_cid_and_data_srcs_stripped_sentinel_survives() {
+    // #69 resolves inline images locally: the IPC layer replaces `cid:`
+    // references with sentinel tokens before sanitization and swaps the
+    // tokens for data: URLs inside the rendered frame. These sanitizer
+    // behaviors are the contract that makes that safe: raw `cid:` and
+    // `data:` src attributes must never survive, sentinel tokens must
+    // pass through untouched.
+    let out = sanitize(r#"<img src="cid:logo@example.com" alt="logo">"#);
+    assert!(!out.to_lowercase().contains("cid:"), "{out}");
+    assert!(out.contains("alt=\"logo\""), "{out}");
+
+    let out = sanitize(r#"<img src="data:image/png;base64,iVBORw0KGgo=">"#);
+    assert!(!out.to_lowercase().contains("data:"), "{out}");
+
+    let out = sanitize(r#"<img src="__runegale_cid_0__" alt="logo"><p>__runegale_cid_1__</p>"#);
+    assert!(out.contains(r#"src="__runegale_cid_0__""#), "{out}");
+    assert!(out.contains("__runegale_cid_1__"), "{out}");
+}
+
+#[test]
 fn script_iframe_object_embed_form_stripped() {
     let html = r#"<p>before</p>
 <script>alert(1)</script>

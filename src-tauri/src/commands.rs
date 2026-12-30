@@ -1,10 +1,18 @@
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use runegale_domain::Account;
 use runegale_gmail::flow::FlowError;
 use runegale_gmail::retry::QuotaRetryPolicy;
-use runegale_store::{AccountRepo, PageCursor, StoreError, ThreadListItem, ThreadRepo};
+use runegale_mailcore::sanitize::sanitize;
+use runegale_mailcore::{parse_message, ParseStatus, ParsedMessage};
+use runegale_store::{
+    AccountRepo, MessageRepo, PageCursor, RawState, StoreError, ThreadListItem, ThreadMessage,
+    ThreadRepo,
+};
 use runegale_sync::{LazyFetchOutcome, PollOutcome};
 use serde::ser::SerializeMap;
 use serde::Serialize;
+use std::collections::HashMap;
 use tauri::{AppHandle, State};
 
 use crate::state::{AppState, LazyFetchError, SyncCheckError};
@@ -414,3 +422,267 @@ pub fn thread_prefetch(
     });
     Ok(ThreadPrefetchDto { entries, error })
 }
+
+/// Inline image resolved from a local MIME part (#69): the frame's CSP only
+/// admits `data:`/`blob:` images, and the bytes never leave this process
+/// (ADR-0004: no remote fetch by construction). The data URL is assembled
+/// here so the frontend only substitutes tokens and never builds schemes.
+#[derive(Serialize)]
+pub struct InlineImageDto {
+    pub token: String,
+    pub data_url: String,
+}
+
+/// Attachment metadata for a chip in the reading pane; never the body.
+#[derive(Serialize)]
+pub struct AttachmentDto {
+    pub file_name: Option<String>,
+    pub mime_type: String,
+    pub size_bytes: usize,
+}
+
+/// One thread message over IPC (#69), newest first within the thread.
+/// `status`: `parsed` (body ready), `failed` (raw kept for the fallback
+/// view), `pending` (body not fetched yet), `no_body` (nothing cacheable
+/// exists for the message).
+#[derive(Serialize)]
+pub struct ThreadMessageDto {
+    pub id: String,
+    pub senders: Vec<String>,
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub date_ms: i64,
+    pub snippet: String,
+    pub status: &'static str,
+    pub body_html: Option<String>,
+    pub body_plain: Option<String>,
+    pub inline_images: Vec<InlineImageDto>,
+    pub attachments: Vec<AttachmentDto>,
+    pub raw_text: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ThreadGetError {
+    Store,
+}
+
+impl ThreadGetError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Store => "thread_get_store_failed",
+        }
+    }
+}
+
+impl Serialize for ThreadGetError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("code", self.code())?;
+        map.serialize_entry("message", &self.to_string())?;
+        map.end()
+    }
+}
+
+impl std::fmt::Display for ThreadGetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store => f.write_str("thread could not be read from local storage"),
+        }
+    }
+}
+
+impl std::error::Error for ThreadGetError {}
+
+impl From<StoreError> for ThreadGetError {
+    fn from(error: StoreError) -> Self {
+        tracing::warn!(error = %error, "thread_get store error");
+        Self::Store
+    }
+}
+
+/// `cid:` references are rewritten to these sentinel tokens before
+/// sanitization: the sanitizer strips raw `cid:` (and `data:`) src
+/// attributes, so tokens are the only way an inline image survives to the
+/// frame, where each token becomes its part's `data:` URL.
+const CID_TOKEN_PREFIX: &str = "__runegale_cid_";
+
+/// The thread for the reading pane (#69): every message newest first with
+/// sanitized bodies, locally resolved inline images, and attachment
+/// metadata. `thread_id` is the provider thread id, as the thread list
+/// hands it to the UI. Unknown or foreign threads read as empty.
+#[tauri::command]
+pub fn thread_get(
+    state: State<'_, AppState>,
+    account_id: String,
+    thread_id: String,
+) -> Result<Vec<ThreadMessageDto>, ThreadGetError> {
+    let conn = state.db().lock().expect("db lock");
+    let messages = MessageRepo::list_full_by_thread(&conn, &account_id, &thread_id)?;
+    Ok(messages.iter().map(thread_message_dto).collect())
+}
+
+fn thread_message_dto(message: &ThreadMessage) -> ThreadMessageDto {
+    let summary = &message.summary;
+    let Some(raw) = message.raw.as_deref() else {
+        let status = match summary.raw_state {
+            RawState::Absent => "pending",
+            RawState::Stored | RawState::NoBody => "no_body",
+        };
+        return ThreadMessageDto {
+            id: summary.provider_message_id.clone(),
+            senders: summary.senders.clone(),
+            recipients: Vec::new(),
+            subject: summary.subject.clone(),
+            date_ms: summary.date_ms,
+            snippet: summary.snippet.clone(),
+            status,
+            body_html: None,
+            body_plain: None,
+            inline_images: Vec::new(),
+            attachments: Vec::new(),
+            raw_text: None,
+        };
+    };
+    let parsed = parse_message(raw);
+    let attachments = parsed
+        .attachments
+        .iter()
+        .map(|attachment| AttachmentDto {
+            file_name: attachment.file_name.clone(),
+            mime_type: attachment.content_type.clone(),
+            size_bytes: attachment.size,
+        })
+        .collect();
+    if parsed.status != ParseStatus::Parsed {
+        return ThreadMessageDto {
+            id: summary.provider_message_id.clone(),
+            senders: summary.senders.clone(),
+            recipients: Vec::new(),
+            subject: summary.subject.clone(),
+            date_ms: summary.date_ms,
+            snippet: summary.snippet.clone(),
+            status: "failed",
+            body_html: None,
+            body_plain: None,
+            inline_images: Vec::new(),
+            attachments,
+            raw_text: Some(String::from_utf8_lossy(raw).into_owned()),
+        };
+    }
+    let (body_html, inline_images) = match &parsed.html {
+        Some(html) => {
+            let (marked, images) = mark_cid_images(html, &parsed);
+            (Some(sanitize(&marked)), images)
+        }
+        None => (None, Vec::new()),
+    };
+    let body_plain = parsed
+        .html
+        .is_none()
+        .then(|| parsed.plain.clone())
+        .flatten();
+    ThreadMessageDto {
+        id: summary.provider_message_id.clone(),
+        senders: summary.senders.clone(),
+        recipients: header_values(&parsed, "To")
+            .into_iter()
+            .chain(header_values(&parsed, "Cc"))
+            .collect(),
+        subject: summary.subject.clone(),
+        date_ms: summary.date_ms,
+        snippet: summary.snippet.clone(),
+        status: "parsed",
+        body_html,
+        body_plain,
+        inline_images,
+        attachments,
+        raw_text: None,
+    }
+}
+
+/// Replaces every resolvable `cid:` reference with a sentinel token and
+/// collects the referenced image parts once each. Unresolvable references
+/// and non-image parts are left for the sanitizer to drop.
+fn mark_cid_images(html: &str, parsed: &ParsedMessage) -> (String, Vec<InlineImageDto>) {
+    let mut out = String::with_capacity(html.len());
+    let mut images: Vec<InlineImageDto> = Vec::new();
+    let mut tokens: HashMap<String, String> = HashMap::new();
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut copied = 0usize;
+    while let Some(found) = lower[cursor..].find("cid:") {
+        let start = cursor + found;
+        let reference_start = start + "cid:".len();
+        let mut reference_end = reference_start;
+        while reference_end < html.len()
+            && !matches!(
+                html.as_bytes()[reference_end],
+                b'"' | b'\'' | b'>' | b' ' | b'\t' | b'\n' | b'\r'
+            )
+        {
+            reference_end += 1;
+        }
+        let reference = &html[reference_start..reference_end];
+        let Some(mime_type) = parsed
+            .part_by_content_id(reference)
+            .and_then(|part| safe_image_mime(&part.content_type))
+        else {
+            cursor = reference_start;
+            continue;
+        };
+        let token = tokens
+            .entry(reference.to_owned())
+            .or_insert_with(|| {
+                let token = format!("{CID_TOKEN_PREFIX}{}__", images.len());
+                let data_url = format!(
+                    "data:{};base64;{}",
+                    mime_type,
+                    BASE64_STANDARD.encode(
+                        &parsed
+                            .part_by_content_id(reference)
+                            .expect("checked above")
+                            .body
+                    )
+                );
+                images.push(InlineImageDto {
+                    token: token.clone(),
+                    data_url,
+                });
+                token
+            })
+            .clone();
+        out.push_str(&html[copied..start]);
+        out.push_str(&token);
+        copied = reference_end;
+        cursor = reference_end;
+    }
+    out.push_str(&html[copied..]);
+    (out, images)
+}
+
+/// Only concrete image types become frame-resolvable data URLs; type
+/// parameters never reach the token, so the data URL stays exact.
+fn safe_image_mime(content_type: &str) -> Option<String> {
+    let mime = content_type.split(';').next()?.trim().to_ascii_lowercase();
+    let subtype = mime.strip_prefix("image/")?;
+    let valid = !subtype.is_empty()
+        && subtype
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid.then_some(mime)
+}
+
+fn header_values(parsed: &ParsedMessage, name: &str) -> Vec<String> {
+    parsed
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(name))
+        .flat_map(|header| header.value.split(','))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+

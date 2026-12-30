@@ -183,6 +183,7 @@ struct DecodedPart {
     file_name: Option<String>,
 }
 
+#[derive(Debug)]
 struct MalformedMessage;
 
 pub(crate) enum MessageStoreOutcome {
@@ -957,6 +958,11 @@ impl MimeBuilder {
                     .unwrap_or("");
                 let bytes = decode_base64_body(data).ok_or(MalformedMessage)?;
                 let (decoded, transfer_encoding) = decode_inline_body(&bytes, part)?;
+                // #69: keep the Content-Id header so `cid:` references in the
+                // HTML body can be resolved against the stored parts later.
+                if let Some(content_id) = find_header(&part.headers, "Content-Id") {
+                    out.push_str(&format!("Content-Id: {content_id}\n"));
+                }
                 out.push_str(&format!(
                     "Content-Transfer-Encoding: {transfer_encoding}\n\n"
                 ));
@@ -1053,11 +1059,59 @@ fn find_header(headers: &[MessageHeader], name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runegale_gmail::api::MessageBodyData;
 
     #[test]
     fn pace_constants_match_adr_0011() {
         assert_eq!(C0_BURST_SIZE, 55);
         assert_eq!(C0_PACE, Duration::from_millis(250));
         assert_eq!(C1_PACE, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn inline_parts_keep_their_content_id_header() {
+        let root = MessagePart {
+            part_id: None,
+            mime_type: Some("multipart/mixed".to_string()),
+            filename: None,
+            headers: Vec::new(),
+            body: None,
+            parts: vec![
+                MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/html".to_string()),
+                    filename: None,
+                    headers: Vec::new(),
+                    body: Some(MessageBodyData {
+                        attachment_id: None,
+                        size: None,
+                        data: Some(STANDARD.encode("<img src=\"cid:logo\">")),
+                    }),
+                    parts: Vec::new(),
+                },
+                MessagePart {
+                    part_id: None,
+                    mime_type: Some("image/png".to_string()),
+                    filename: None,
+                    headers: vec![MessageHeader {
+                        name: "Content-Id".to_string(),
+                        value: "<logo@example.com>".to_string(),
+                    }],
+                    body: Some(MessageBodyData {
+                        attachment_id: None,
+                        size: None,
+                        data: Some(STANDARD.encode([0x89u8, 0x50, 0x4e, 0x47])),
+                    }),
+                    parts: Vec::new(),
+                },
+            ],
+        };
+        let (mime, parts) = build_mime_and_parts(&[], &root).expect("build mime");
+        assert!(
+            mime.contains("Content-Id: <logo@example.com>"),
+            "the stored MIME must keep the cid so #69 can resolve it: {mime}"
+        );
+        assert_eq!(parts.len(), 2);
+        assert!(!parts[1].is_attachment);
     }
 }

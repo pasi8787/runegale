@@ -36,6 +36,7 @@ fn main() {
             commands::account_check_now,
             commands::check_now_global,
             commands::thread_fetch_bodies,
+            commands::thread_get,
             commands::thread_prefetch,
             commands::threads_list
         ])
