@@ -690,8 +690,53 @@ fn header_values(parsed: &ParsedMessage, name: &str) -> Vec<String> {
         .headers
         .iter()
         .filter(|header| header.name.eq_ignore_ascii_case(name))
-        .flat_map(|header| header.value.split(','))
-        .map(|value| value.trim().to_owned())
+        .flat_map(|header| split_address_list(&header.value))
+        .collect()
+}
+
+/// Splits a comma-separated address list without breaking inside quoted
+/// display names or parenthesized comments: both may legally contain commas
+/// (RFC 5322 phrase and comment syntax), so a plain `split(',')` would tear
+/// `"Doe, John" <john@example.com>` into fragments.
+fn split_address_list(value: &str) -> Vec<String> {
+    let mut recipients = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut paren_depth = 0usize;
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            escaped = false;
+            current.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                escaped = true;
+                current.push(ch);
+            }
+            '"' if paren_depth == 0 => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            '(' if !in_quotes => {
+                paren_depth += 1;
+                current.push(ch);
+            }
+            ')' if !in_quotes && paren_depth > 0 => {
+                paren_depth -= 1;
+                current.push(ch);
+            }
+            ',' if !in_quotes && paren_depth == 0 => {
+                recipients.push(current.trim().to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    recipients.push(current.trim().to_owned());
+    recipients
+        .into_iter()
         .filter(|value| !value.is_empty())
         .collect()
 }
@@ -700,7 +745,9 @@ fn header_values(parsed: &ParsedMessage, name: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use runegale_domain::{Account, AccountStatus, Provider};
+    use runegale_gmail::api::{Message, MessageBodyData, MessageHeader, MessagePart, Thread};
     use runegale_store::{AccountRepo, ThreadRecord, ThreadRepo};
+    use runegale_sync::store_thread_bodies;
     use tempfile::TempDir;
 
     /// Command-level harness: the real `AppState` over a temp data dir, so
@@ -796,5 +843,146 @@ mod tests {
             threads_list_page(&state, "acc-1", None, Some(cursor), Some(10)).expect("second page");
         assert_eq!(second.items.len(), 2);
         assert_eq!(second.next_cursor, None);
+    }
+
+    #[test]
+    fn recipient_split_keeps_commas_inside_display_names_and_comments() {
+        let parsed = parse_message(
+            b"From: alice@example.com\r\n\
+              To: \"Doe, John\" <john@example.com>, \"Smith, Jane\" <jane@example.com>, \
+              Bob (bobby, jr) <bob@example.com>\r\nSubject: hi\r\n\r\nhello",
+        );
+        assert_eq!(parsed.status, ParseStatus::Parsed);
+        assert_eq!(
+            header_values(&parsed, "To"),
+            vec![
+                "\"Doe, John\" <john@example.com>".to_owned(),
+                "\"Smith, Jane\" <jane@example.com>".to_owned(),
+                "Bob (bobby, jr) <bob@example.com>".to_owned(),
+            ]
+        );
+        assert!(header_values(&parsed, "Cc").is_empty());
+    }
+
+    #[test]
+    fn cid_images_round_trip_from_gmail_payload_through_sync_to_frame() {
+        // #69 end to end: a Gmail-style payload with an inline image must
+        // survive sync's MIME rebuild, mailcore's parse, and the IPC
+        // `cid:` token pass, ending as a frame-resolvable data URL.
+        let (_dir, state) = harness();
+        let conn = state.db().lock().expect("db lock");
+        AccountRepo::upsert(
+            &conn,
+            &Account {
+                id: "acc-1".to_owned(),
+                provider: Provider::Gmail,
+                email: "acc-1@example.com".to_owned(),
+                display_name: "ACC-1".to_owned(),
+                status: AccountStatus::UpToDate,
+            },
+        )
+        .expect("seed account");
+        ThreadRepo::upsert(
+            &conn,
+            &ThreadRecord {
+                id: "acc-1:prov-thr-1".to_owned(),
+                account_id: "acc-1".to_owned(),
+                provider_thread_id: "prov-thr-1".to_owned(),
+                subject: "cid".to_owned(),
+                snippet: "snippet".to_owned(),
+                latest_date_ms: 1_700_000_000_000,
+                sync_order: 0,
+            },
+        )
+        .expect("seed thread");
+
+        let png: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        let thread = Thread {
+            id: "prov-thr-1".to_owned(),
+            history_id: None,
+            messages: vec![Message {
+                id: "gmsg-1".to_owned(),
+                thread_id: "prov-thr-1".to_owned(),
+                snippet: Some("look".to_owned()),
+                history_id: None,
+                label_ids: Vec::new(),
+                internal_date: Some("1700000000000".to_owned()),
+                payload: Some(MessagePart {
+                    part_id: None,
+                    mime_type: Some("multipart/mixed".to_owned()),
+                    filename: None,
+                    headers: vec![
+                        MessageHeader {
+                            name: "From".to_owned(),
+                            value: "alice@example.com".to_owned(),
+                        },
+                        MessageHeader {
+                            name: "To".to_owned(),
+                            value: "bob@example.com".to_owned(),
+                        },
+                        MessageHeader {
+                            name: "Subject".to_owned(),
+                            value: "cid test".to_owned(),
+                        },
+                        MessageHeader {
+                            name: "Date".to_owned(),
+                            value: "Mon, 01 Jan 2024 00:00:00 +0000".to_owned(),
+                        },
+                    ],
+                    body: None,
+                    parts: vec![
+                        MessagePart {
+                            part_id: None,
+                            mime_type: Some("text/html".to_owned()),
+                            filename: None,
+                            headers: Vec::new(),
+                            body: Some(MessageBodyData {
+                                attachment_id: None,
+                                size: None,
+                                data: Some(
+                                    BASE64_STANDARD
+                                        .encode("<p>hi <img src=\"cid:logo@example.com\"></p>"),
+                                ),
+                            }),
+                            parts: Vec::new(),
+                        },
+                        MessagePart {
+                            part_id: None,
+                            mime_type: Some("image/png".to_owned()),
+                            filename: None,
+                            headers: vec![MessageHeader {
+                                name: "Content-Id".to_owned(),
+                                value: "<logo@example.com>".to_owned(),
+                            }],
+                            body: Some(MessageBodyData {
+                                attachment_id: None,
+                                size: None,
+                                data: Some(BASE64_STANDARD.encode(png)),
+                            }),
+                            parts: Vec::new(),
+                        },
+                    ],
+                }),
+            }],
+        };
+        store_thread_bodies(&conn, "acc-1", "prov-thr-1", &thread).expect("store bodies");
+
+        let messages = MessageRepo::list_full_by_thread(&conn, "acc-1", "prov-thr-1")
+            .expect("read stored thread");
+        assert_eq!(messages.len(), 1);
+        let raw = messages[0].raw.as_deref().expect("raw MIME stored");
+        let parsed = parse_message(raw);
+        assert_eq!(parsed.status, ParseStatus::Parsed);
+        let html = parsed.html.as_deref().expect("html body");
+        assert!(html.contains("cid:logo@example.com"), "{html}");
+
+        let (marked, images) = mark_cid_images(html, &parsed);
+        assert!(!marked.contains("cid:"), "{marked}");
+        assert_eq!(images.len(), 1);
+        assert!(marked.contains(&images[0].token), "{marked}");
+        assert_eq!(
+            images[0].data_url,
+            format!("data:image/png;base64;{}", BASE64_STANDARD.encode(png))
+        );
     }
 }
