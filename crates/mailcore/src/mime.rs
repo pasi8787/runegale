@@ -182,35 +182,170 @@ fn unfold_line_folds(value: &[u8]) -> Vec<u8> {
 // so a mid-token fold like `text/\r\n plain` fails to parse even though the
 // RFC 5322 unfolded value is fine. Unfold Content-Type fields — root and
 // every nested part — before parsing; values that remain unparseable after
-// unfolding still fail closed in [`valid_content_type`].
+// unfolding still fail closed in [`valid_content_type`]. Only header blocks
+// are scanned: a block ends at a blank line or a boundary delimiter, so
+// header-like text inside a body (e.g. a `Content-Type: fake` line in a
+// text/plain body) is copied verbatim instead of being folded away.
 fn unfold_content_type_fields(raw: &[u8]) -> Cow<'_, [u8]> {
     let mut unfolded = Vec::with_capacity(raw.len());
+    // Open multipart boundaries, innermost last: a part's header block only
+    // starts after one of these delimiters, which is what keeps body text
+    // from being mistaken for a header block.
+    let mut open: Vec<Vec<u8>> = Vec::new();
+    // Boundary declared by the Content-Type of the header block currently
+    // being scanned; it opens a multipart body when the block ends at a
+    // blank line.
+    let mut declared: Option<Vec<u8>> = None;
+    let mut in_header = true;
     let mut pos = 0;
     while pos < raw.len() {
         let line_end = line_end(raw, pos);
-        if is_content_type_header(&raw[pos..line_end]) {
-            let field_end = content_type_field_end(raw, line_end);
-            // The field's final line terminator ends the header, it is not a
-            // fold, so unfold only the bytes before it.
-            let mut content_end = field_end;
-            if content_end > pos && raw[content_end - 1] == b'\n' {
-                content_end -= 1;
-                if content_end > pos && raw[content_end - 1] == b'\r' {
-                    content_end -= 1;
-                }
+        let line = &raw[pos..line_end];
+        if let Some((boundary, closing)) = boundary_delimiter(line, &open) {
+            if closing {
+                open.truncate(boundary);
+                in_header = false;
+            } else {
+                in_header = true;
             }
-            unfolded.extend_from_slice(&unfold_line_folds(&raw[pos..content_end]));
-            unfolded.extend_from_slice(&raw[content_end..field_end]);
-            pos = field_end;
-        } else {
-            unfolded.extend_from_slice(&raw[pos..line_end]);
-            pos = line_end;
+            declared = None;
+        } else if in_header {
+            if is_blank_header_line(line) {
+                in_header = false;
+                if let Some(boundary) = declared.take() {
+                    open.push(boundary);
+                }
+            } else if is_content_type_header(line) {
+                let field_end = content_type_field_end(raw, line_end);
+                // The field's final line terminator ends the header, it is not
+                // a fold, so unfold only the bytes before it.
+                let mut content_end = field_end;
+                if content_end > pos && raw[content_end - 1] == b'\n' {
+                    content_end -= 1;
+                    if content_end > pos && raw[content_end - 1] == b'\r' {
+                        content_end -= 1;
+                    }
+                }
+                let field = unfold_line_folds(&raw[pos..content_end]);
+                declared = content_type_boundary(&field);
+                unfolded.extend_from_slice(&field);
+                unfolded.extend_from_slice(&raw[content_end..field_end]);
+                pos = field_end;
+                continue;
+            } else {
+                let field_end = content_type_field_end(raw, line_end);
+                unfolded.extend_from_slice(&raw[pos..field_end]);
+                pos = field_end;
+                continue;
+            }
         }
+        unfolded.extend_from_slice(line);
+        pos = line_end;
     }
     if unfolded.as_slice() == raw {
         Cow::Borrowed(raw)
     } else {
         Cow::Owned(unfolded)
+    }
+}
+
+/// Matches a boundary delimiter line against the open boundaries, innermost
+/// first, mirroring mail-parser: `--` followed by an open boundary and then
+/// `--` (close), a line ending, or whitespace padding (open).
+fn boundary_delimiter(line: &[u8], open: &[Vec<u8>]) -> Option<(usize, bool)> {
+    let after_dashes = line.strip_prefix(b"--")?;
+    for (index, boundary) in open.iter().enumerate().rev() {
+        let Some(rest) = after_dashes.strip_prefix(boundary.as_slice()) else {
+            continue;
+        };
+        let closing = match rest {
+            [] | [b'\n' | b'\r' | b' ' | b'\t', ..] => false,
+            [b'-', b'-', ..] => true,
+            _ => continue,
+        };
+        return Some((index, closing));
+    }
+    None
+}
+
+/// A header block ends at a blank line: a line whose bytes before the line
+/// terminator are all whitespace, mirroring mail-parser's blank detection.
+fn is_blank_header_line(line: &[u8]) -> bool {
+    let content = line.strip_suffix(b"\n").unwrap_or(line);
+    content
+        .iter()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\x0c'))
+}
+
+const BOUNDARY_PARAM: &[u8] = b"boundary=";
+
+/// The boundary parameter of an unfolded Content-Type field. Quote-aware, so
+/// a `boundary=`-looking substring inside a quoted parameter (e.g. a file
+/// name) cannot pose as the boundary.
+fn content_type_boundary(field: &[u8]) -> Option<Vec<u8>> {
+    let value = field.splitn(2, |byte| *byte == b':').nth(1)?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut at_parameter_start = true;
+    let mut at = 0;
+    while at < value.len() {
+        if !in_quotes
+            && !escaped
+            && at_parameter_start
+            && value[at..].len() >= BOUNDARY_PARAM.len()
+            && value[at..at + BOUNDARY_PARAM.len()].eq_ignore_ascii_case(BOUNDARY_PARAM)
+        {
+            return boundary_value(&value[at + BOUNDARY_PARAM.len()..]);
+        }
+        let byte = value[at];
+        if escaped {
+            escaped = false;
+        } else if in_quotes {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => in_quotes = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_quotes = true,
+                b';' => at_parameter_start = true,
+                b' ' | b'\t' => {}
+                _ => at_parameter_start = false,
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+fn boundary_value(rest: &[u8]) -> Option<Vec<u8>> {
+    if rest.first() == Some(&b'"') {
+        let mut boundary = Vec::new();
+        let mut escaped = false;
+        for &byte in &rest[1..] {
+            if escaped {
+                boundary.push(byte);
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                return Some(boundary);
+            } else {
+                boundary.push(byte);
+            }
+        }
+        None
+    } else {
+        let end = rest
+            .iter()
+            .position(|byte| *byte == b';')
+            .unwrap_or(rest.len());
+        let mut token = &rest[..end];
+        while matches!(token.last(), Some(b' ') | Some(b'\t')) {
+            token = &token[..token.len() - 1];
+        }
+        (!token.is_empty()).then_some(token.to_vec())
     }
 }
 

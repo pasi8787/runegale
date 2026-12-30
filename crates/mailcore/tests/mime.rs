@@ -307,6 +307,29 @@ fn folded_content_type_unfolds_before_parsing() {
 }
 
 #[test]
+fn header_like_body_lines_survive_unfolding() {
+    // Regression: unfolding used to scan the whole raw message, so a body line
+    // that resembles a header (`Content-Type: fake` plus an indented
+    // continuation) was folded into the preceding field and lost its CRLF.
+    // Unfolding is now bounded to header blocks, so the body round-trips.
+    let raw = b"Content-Type: text/plain; charset=utf-8\r\n\r\nline one\r\nContent-Type: fake\r\n indented\r\n";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(
+        message.plain.as_deref(),
+        Some("line one\r\nContent-Type: fake\r\n indented\r\n")
+    );
+
+    // The same must hold inside a part: the part's body keeps its header-like
+    // line intact while the enclosing boundary still terminates the block.
+    let nested = b"Content-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nline one\r\nContent-Type: fake\r\n indented\r\n--B--\r\n";
+    let message = parse_message(nested);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    let part = message.parts.first().expect("one part");
+    assert_eq!(part.text(), "line one\r\nContent-Type: fake\r\n indented");
+}
+
+#[test]
 fn rfc2047_handles_folded_separators_and_quoted_strings() {
     use runegale_mailcore::charset::decode_rfc2047;
     // Whitespace (including CRLF+WSP folding) between adjacent encoded words is

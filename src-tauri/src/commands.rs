@@ -697,7 +697,9 @@ fn header_values(parsed: &ParsedMessage, name: &str) -> Vec<String> {
 /// Splits a comma-separated address list without breaking inside quoted
 /// display names or parenthesized comments: both may legally contain commas
 /// (RFC 5322 phrase and comment syntax), so a plain `split(',')` would tear
-/// `"Doe, John" <john@example.com>` into fragments.
+/// `"Doe, John" <john@example.com>` into fragments. RFC 5322 quoted-pairs
+/// (`\X`) apply inside comments too, so an escaped `)` must not close a
+/// comment and expose a comma that would split the list.
 fn split_address_list(value: &str) -> Vec<String> {
     let mut recipients = Vec::new();
     let mut current = String::new();
@@ -711,7 +713,7 @@ fn split_address_list(value: &str) -> Vec<String> {
             continue;
         }
         match ch {
-            '\\' if in_quotes => {
+            '\\' if in_quotes || paren_depth > 0 => {
                 escaped = true;
                 current.push(ch);
             }
@@ -862,6 +864,20 @@ mod tests {
             ]
         );
         assert!(header_values(&parsed, "Cc").is_empty());
+    }
+
+    #[test]
+    fn recipient_split_keeps_escaped_paren_inside_comment() {
+        // RFC 5322 quoted-pairs apply inside comments too, so the `\)` in the
+        // display name must not close the comment and split the address list.
+        let recipients = split_address_list("Bob (a\\) , b) <bob@example.com>, carol@example.com");
+        assert_eq!(
+            recipients,
+            vec![
+                "Bob (a\\) , b) <bob@example.com>".to_owned(),
+                "carol@example.com".to_owned(),
+            ]
+        );
     }
 
     #[test]
