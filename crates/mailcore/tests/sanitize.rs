@@ -74,14 +74,21 @@ fn remote_img_src_rewritten_to_local_placeholder() {
 <img src=" //example.com/e.png">
 <img src="htt&#10;p://example.com/f.png">
 <img src="&#9;//example.com/g.png">
+<img src="http:/evil.example.com/h.png">
+<img src="http:\evil.example.com\i.png">
+<img src="http:evil.example.com/j.png">
+<img src="https:evil.example.com/k.png">
+<img src="\/evil.example.com/l.png">
+<img src="/\evil.example.com/m.png">
+<img src="\\evil.example.com/n.png">
 <img src="/local.png">
 <img src="cid:inline@example.com">
 <a href="http://example.com/link">link stays clickable</a>"#;
     let out = sanitize(html);
     assert_eq!(
         out.matches(REMOTE_IMAGE_PLACEHOLDER).count(),
-        7,
-        "every remote img src (incl. case/tab/newline/space variants) rewrites: {out}"
+        14,
+        "every remote img src (incl. case/tab/newline/space/backslash variants) rewrites: {out}"
     );
     assert!(out.contains(r#"src="/local.png""#), "{out}");
     assert!(!out.contains("cid:"), "cid: src should be dropped: {out}");
@@ -115,10 +122,18 @@ fn dangerous_style_declarations_dropped() {
 
 #[test]
 fn text_quotes_escaped_for_srcdoc_embedding() {
-    let out = sanitize(r#"<p>say "hi" to "world"</p>"#);
+    let out = sanitize(r#"<p>say "hi" to "world" and it's fine</p>"#);
     assert!(
         out.contains("say &quot;hi&quot; to &quot;world&quot;"),
         "text quotes must be escaped: {out}"
+    );
+    assert!(
+        out.contains("it&#39;s"),
+        "text apostrophes must be escaped too: {out}"
+    );
+    assert!(
+        !out.contains('\''),
+        "no raw apostrophe may survive for single-quoted srcdoc: {out}"
     );
     // Attribute delimiters remain raw (standard HTML serialization); #69
     // escapes the whole string for attribute context. The invariant this
@@ -236,14 +251,22 @@ fn hostile_fixture_suite_produces_no_network_reference() {
                 "fixture {name} leaked {needle:?}: {out}"
             );
         }
-        // No remote reference can fire from an img src on load. Remote
-        // url() inside inline styles is intentionally kept (issue #67
-        // acceptance criteria); the #69 CSP makes such fetches inert.
-        for remote_src in ["src=\"http", "src=\"https", "src=\"//"] {
+        // No remote reference can fire from an img src on load: every
+        // surviving src must be the local placeholder or a single-slash
+        // relative path (which also rules out host-only forms like
+        // `http:evil.example.com`, `\\evil.example.com`, `\/evil…`).
+        // Remote url() inside inline styles is intentionally kept (issue
+        // #67 acceptance criteria); the #69 CSP makes such fetches inert.
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find("src=\"") {
+            let after = &rest[pos + 5..];
+            let value = after.split('\"').next().unwrap_or_default();
             assert!(
-                !out.contains(remote_src),
-                "fixture {name} remote src ({remote_src}): {out}"
+                value == REMOTE_IMAGE_PLACEHOLDER
+                    || (value.starts_with('/') && !value.starts_with("//")),
+                "fixture {name} img src escapes local placeholder ({value:?}): {out}"
             );
+            rest = &after[value.len()..];
         }
     }
 }

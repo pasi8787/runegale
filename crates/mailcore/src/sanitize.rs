@@ -18,8 +18,9 @@
 //!   property names (`COLOR:red`) are dropped. Safe direction; email CSS is
 //!   machine-generated lowercase in practice.
 //! - Output is html5ever-serialized: attribute values are fully escaped, but
-//!   text nodes keep raw `"` characters — [`escape_text_quotes`] restores
-//!   srcdoc safety so the result can be embedded in any `srcdoc` attribute.
+//!   text nodes keep raw `"` and `'` characters — [`escape_text_quotes`]
+//!   escapes both so the result can be embedded in any `srcdoc` attribute,
+//!   whether double- or single-quoted.
 //! - Sanitizing already-sanitized output degrades fail-closed: the
 //!   placeholder's `data:` scheme is not whitelisted, so a second pass drops
 //!   remote-image `src` attributes entirely. Not idempotent by design.
@@ -162,10 +163,12 @@ fn set(items: &[&'static str]) -> HashSet<&'static str> {
 ///
 /// Mirrors the WHATWG URL preprocessing that both ammonia's scheme check and
 /// the browser image loader apply: ASCII tabs and newlines are removed
-/// anywhere in the value, then leading/trailing C0 controls and spaces are
-/// trimmed. Without this, `htt&#10;p://evil/x.png` or `" //evil/x.png"`
-/// survive ammonia (scheme parse succeeds after preprocessing) yet still
-/// fetch remotely — verified by probe before this check was added.
+/// anywhere in the value, leading/trailing C0 controls and spaces are
+/// trimmed, and backslashes count as forward slashes for special schemes.
+/// Without this, `htt&#10;p://evil/x.png`, `" //evil/x.png"`, or
+/// `http:\evil/x.png` survive ammonia (scheme parse succeeds after
+/// preprocessing) yet still fetch remotely — verified by probe before each
+/// rule was added.
 fn is_remote_url(value: &str) -> bool {
     let mut stripped = String::with_capacity(value.len());
     for c in value.chars() {
@@ -173,16 +176,19 @@ fn is_remote_url(value: &str) -> bool {
             stripped.push(c);
         }
     }
-    let normalized = stripped.trim_matches(|c: char| c <= '\u{20}');
+    let trimmed = stripped.trim_matches(|c: char| c <= '\u{20}');
+    let normalized = trimmed.replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
+    lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//")
 }
 
-/// Escapes raw `"` characters in text nodes so the output contains none.
+/// Escapes raw `"` and `'` characters in text nodes so the output contains
+/// neither.
 ///
-/// html5ever escapes `"` inside attribute values but not in text, which would
-/// break naive `srcdoc="…"` embedding (#69). Sound for sanitizer output:
-/// raw `<`/`>` only occur as tag delimiters and raw `"` only in text.
+/// html5ever escapes `"` inside attribute values but not in text, which
+/// would break naive `srcdoc="…"` or `srcdoc='…'` embedding (#69). Sound for
+/// sanitizer output: raw `<`/`>` only occur as tag delimiters and raw quotes
+/// only in text.
 fn escape_text_quotes(html: &str) -> String {
     let mut out = String::with_capacity(html.len() + 16);
     let mut in_tag = false;
@@ -197,6 +203,7 @@ fn escape_text_quotes(html: &str) -> String {
                 out.push(c);
             }
             '"' if !in_tag => out.push_str("&quot;"),
+            '\'' if !in_tag => out.push_str("&#39;"),
             _ => out.push(c),
         }
     }
