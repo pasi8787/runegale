@@ -201,6 +201,19 @@ fn unfold_content_type_fields(raw: &[u8]) -> Cow<'_, [u8]> {
     while pos < raw.len() {
         let line_end = line_end(raw, pos);
         let line = &raw[pos..line_end];
+        // A header block can end directly at its declared boundary when no
+        // blank line separates the fields from the delimiter. As with a
+        // blank-line end, the declared boundary then opens the nested body,
+        // so push it onto the open stack before delimiter matching;
+        // otherwise later delimiters go unrecognized, the nested part's
+        // header block never reopens, and its folded Content-Type stays
+        // folded.
+        if let Some(boundary) = &declared {
+            if boundary_delimiter(line, std::slice::from_ref(boundary)).is_some() {
+                open.push(boundary.clone());
+                declared = None;
+            }
+        }
         if let Some((boundary, closing)) = boundary_delimiter(line, &open) {
             if closing {
                 open.truncate(boundary);

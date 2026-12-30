@@ -330,6 +330,24 @@ fn header_like_body_lines_survive_unfolding() {
 }
 
 #[test]
+fn boundary_delimiter_without_blank_line_reopens_header_blocks() {
+    // Regression: a header block can end directly at its declared boundary
+    // when no blank line separates the fields from the delimiter. Unfolding
+    // missed that delimiter, so the open stack never received the inner
+    // boundary: the later `--INNER` delimiter went unrecognized, the nested
+    // part's header block never reopened, and its folded Content-Type stayed
+    // folded.
+    let raw = b"Content-Type: multipart/mixed; boundary=\"OUTER\"\r\n\r\n--OUTER\r\nContent-Type: multipart/alternative; boundary=\"INNER\"\r\n--INNER\r\nContent-Type: text/plain\r\n\r\none\r\n--INNER\r\nContent-Type: text/\r\n html; charset=utf-8\r\n\r\n<html>body</html>\r\n--INNER--\r\n--OUTER--\r\n";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    let part = message.parts.first().expect("one part");
+    assert_eq!(
+        part.text(),
+        "one\r\n--INNER\r\nContent-Type: text/ html; charset=utf-8\r\n\r\n<html>body</html>\r\n--INNER--"
+    );
+}
+
+#[test]
 fn rfc2047_handles_folded_separators_and_quoted_strings() {
     use runegale_mailcore::charset::decode_rfc2047;
     // Whitespace (including CRLF+WSP folding) between adjacent encoded words is
