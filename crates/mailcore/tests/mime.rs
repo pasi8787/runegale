@@ -13,6 +13,13 @@ const QUOTED_PRINTABLE: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\nCon
 
 const BASE64_BODY: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8gYmFzZTY0IHdvcmxkIQ==\r\n";
 
+const BASE64URL_BODY: &[u8] =
+    b"Content-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\n---_vt6tvu8=\r\n";
+
+const PLAIN_ONLY: &[u8] = b"Subject: Plain only\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"PLNB\"\r\n\r\n--PLNB\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nonly plain\r\n--PLNB--\r\n";
+
+const HTML_ONLY: &[u8] = b"Subject: HTML only\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"HTMB\"\r\n\r\n--HTMB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>only html</p>\r\n--HTMB--\r\n";
+
 const SHIFT_JIS_GREETING: [u8; 10] = [0x82, 0xB1, 0x82, 0xF1, 0x82, 0xC9, 0x82, 0xBF, 0x82, 0xCD];
 
 const ISO_2022_JP_GREETING: [u8; 16] = [
@@ -48,6 +55,19 @@ fn multipart_alternative_prefers_html_with_plain_fallback() {
     assert_eq!(message.parts.len(), 2);
     assert!(message.attachments.is_empty());
     assert_eq!(header_value(&message, "Subject"), "Multi-part");
+}
+
+#[test]
+fn multipart_alternative_without_the_other_alternative() {
+    let plain_only = parse_message(PLAIN_ONLY);
+    assert_eq!(plain_only.status, ParseStatus::Parsed);
+    assert_eq!(plain_only.plain.as_deref(), Some("only plain"));
+    assert_eq!(plain_only.html, None);
+
+    let html_only = parse_message(HTML_ONLY);
+    assert_eq!(html_only.status, ParseStatus::Parsed);
+    assert_eq!(html_only.html.as_deref(), Some("<p>only html</p>"));
+    assert_eq!(html_only.plain, None);
 }
 
 #[test]
@@ -97,6 +117,27 @@ fn base64_body_decodes() {
     let message = parse_message(BASE64_BODY);
     assert_eq!(message.status, ParseStatus::Parsed);
     assert_eq!(message.plain.as_deref(), Some("Hello base64 world!"));
+}
+
+#[test]
+fn base64url_body_decodes() {
+    // The URL-safe alphabet (RFC 4648 §5) maps back to the standard one
+    // before decoding; mail-parser alone mis-decodes `-`/`_` bodies.
+    let message = parse_message(BASE64URL_BODY);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    let part = message.parts.first().expect("decoded part");
+    assert_eq!(
+        part.body,
+        vec![0xfb, 0xef, 0xbf, 0xbe, 0xde, 0xad, 0xbe, 0xef]
+    );
+}
+
+#[test]
+fn base64_body_with_invalid_characters_still_fails() {
+    // `!` belongs to neither alphabet, so the body stays rejected even at
+    // an otherwise valid length.
+    let raw = b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nabcd!efgh\r\n";
+    assert_eq!(parse_message(raw).status, ParseStatus::Failed);
 }
 
 #[test]
@@ -233,6 +274,36 @@ fn folded_headers_unfold_across_value_forms() {
     let message = parse_message(encoded);
     assert_eq!(message.status, ParseStatus::Parsed);
     assert_eq!(header_value(&message, "X-Encoded"), "firstsecond");
+
+    // Unfolding keeps the continuation line's whitespace verbatim per
+    // RFC 5322 §2.2.3 instead of collapsing to a single space.
+    let spaced = b"X-Plain: first\r\n   second\r\n\r\nbody";
+    let message = parse_message(spaced);
+    assert_eq!(header_value(&message, "X-Plain"), "first   second");
+}
+
+#[test]
+fn folded_content_type_unfolds_before_parsing() {
+    // mail-parser keeps CRLF folds inside a field value and its Content-Type
+    // parser rejects a fold anywhere but at a parameter boundary, so the
+    // RFC 5322 unfolded value has to reach it; `text/\r\n plain` used to
+    // fail the whole message.
+    let mid_token =
+        b"Content-Type: text/\r\n plain\r\nContent-Transfer-Encoding: 8bit\r\n\r\nbody\r\n";
+    let message = parse_message(mid_token);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("body\r\n"));
+
+    // A nested part's folded Content-Type fails the whole message the same
+    // way, so unfolding covers nested header blocks too.
+    let nested = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/\r\n plain\r\n\r\nx\r\n--B--\r\n";
+    let message = parse_message(nested);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(message.plain.as_deref(), Some("x"));
+
+    // Unfolding cannot rescue a value that is still unparseable.
+    let garbage = b"Content-Type: ==========\r\n folded\r\n\r\nbody\r\n";
+    assert_eq!(parse_message(garbage).status, ParseStatus::Failed);
 }
 
 #[test]
@@ -295,6 +366,18 @@ fn encoded_word_headers_decode() {
     let message = parse_message(raw);
     assert_eq!(header_value(&message, "Subject"), "süße Mail");
     assert_eq!(header_value(&message, "X-Greeting"), "AB");
+}
+
+#[test]
+fn q_encoded_word_headers_decode() {
+    // The suite's other encoded-word coverage is B-encoded; Q-encoded words
+    // (including `_`/`=20` spaces) must decode through the same path.
+    let raw =
+        b"Subject: =?UTF-8?Q?caf=C3=A9?=\r\nX-Greeting: =?UTF-8?Q?=C3=BCber=20=C3=A9?=\r\n\r\nbody";
+    let message = parse_message(raw);
+    assert_eq!(message.status, ParseStatus::Parsed);
+    assert_eq!(header_value(&message, "Subject"), "café");
+    assert_eq!(header_value(&message, "X-Greeting"), "über é");
 }
 
 #[test]

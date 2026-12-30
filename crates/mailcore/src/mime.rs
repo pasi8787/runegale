@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use base64::Engine as _;
 use mail_parser::{Encoding, MessageParser, MessagePart, PartKind};
 
 use crate::charset;
@@ -86,7 +88,8 @@ impl ParsedMessage {
 /// accepts several truncated or header-less forms, so completeness is checked
 /// separately (see [`is_complete`]).
 pub fn parse_message(raw: &[u8]) -> ParsedMessage {
-    let Some(message) = MessageParser::new().parse(raw) else {
+    let unfolded = unfold_content_type_fields(raw);
+    let Some(message) = MessageParser::new().parse(&unfolded) else {
         return ParsedMessage::failed();
     };
     if !is_complete(&message) {
@@ -140,22 +143,105 @@ fn header_value(header: &mail_parser::Header) -> String {
 // mail-parser unfolds `Text`-form values itself but keeps CRLF folds in
 // values parsed as raw, as text lists (Message-ID), or as addresses, and a
 // fold before an encoded word would otherwise survive RFC 2047 decoding as
-// a literal line break; unfold every value per RFC 5322 §2.2.3 so folds
-// collapse to a single space.
+// a literal line break; unfold every value per RFC 5322 §2.2.3.
 fn unfold(value: &str) -> String {
     if !value.contains(['\r', '\n']) {
         return value.to_owned();
     }
-    let mut unfolded = String::with_capacity(value.len());
+    // Removing ASCII fold bytes cannot invalidate UTF-8. raw_value keeps the
+    // whitespace after the colon and the field's own CRLF, so trim the ends
+    // after unfolding; interior whitespace stays verbatim.
+    String::from_utf8(unfold_line_folds(value.as_bytes()))
+        .unwrap_or_else(|_| value.to_owned())
+        .trim()
+        .to_owned()
+}
+
+/// RFC 5322 §2.2.3 unfolding: drop each fold (CRLF, or a stray CR/LF) and
+/// keep the continuation line's whitespace verbatim — collapsing to a single
+/// space would corrupt `=?utf-8?Q?a?=\r\n =?utf-8?Q?b?=` into an invalid
+/// encoded-word pair.
+fn unfold_line_folds(value: &[u8]) -> Vec<u8> {
+    let mut unfolded = Vec::with_capacity(value.len());
     let mut rest = value;
-    while let Some(at) = rest.find(['\r', '\n']) {
-        let (line, tail) = rest.split_at(at);
-        unfolded.push_str(line.trim_end_matches([' ', '\t']));
-        unfolded.push(' ');
-        rest = tail.trim_start_matches([' ', '\t', '\r', '\n']);
+    while let Some(at) = rest.iter().position(|&byte| byte == b'\r' || byte == b'\n') {
+        unfolded.extend_from_slice(&rest[..at]);
+        rest = &rest[at..];
+        let fold = rest
+            .iter()
+            .take_while(|&&byte| byte == b'\r' || byte == b'\n')
+            .count();
+        rest = &rest[fold..];
     }
-    unfolded.push_str(rest);
-    unfolded.trim().to_owned()
+    unfolded.extend_from_slice(rest);
+    unfolded
+}
+
+// mail-parser keeps CRLF folds inside a header field value and its
+// Content-Type parser rejects a fold anywhere but at a parameter boundary,
+// so a mid-token fold like `text/\r\n plain` fails to parse even though the
+// RFC 5322 unfolded value is fine. Unfold Content-Type fields — root and
+// every nested part — before parsing; values that remain unparseable after
+// unfolding still fail closed in [`valid_content_type`].
+fn unfold_content_type_fields(raw: &[u8]) -> Cow<'_, [u8]> {
+    let mut unfolded = Vec::with_capacity(raw.len());
+    let mut pos = 0;
+    while pos < raw.len() {
+        let line_end = line_end(raw, pos);
+        if is_content_type_header(&raw[pos..line_end]) {
+            let field_end = content_type_field_end(raw, line_end);
+            // The field's final line terminator ends the header, it is not a
+            // fold, so unfold only the bytes before it.
+            let mut content_end = field_end;
+            if content_end > pos && raw[content_end - 1] == b'\n' {
+                content_end -= 1;
+                if content_end > pos && raw[content_end - 1] == b'\r' {
+                    content_end -= 1;
+                }
+            }
+            unfolded.extend_from_slice(&unfold_line_folds(&raw[pos..content_end]));
+            unfolded.extend_from_slice(&raw[content_end..field_end]);
+            pos = field_end;
+        } else {
+            unfolded.extend_from_slice(&raw[pos..line_end]);
+            pos = line_end;
+        }
+    }
+    if unfolded.as_slice() == raw {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(unfolded)
+    }
+}
+
+fn line_end(raw: &[u8], from: usize) -> usize {
+    raw[from..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(raw.len(), |at| from + at + 1)
+}
+
+fn is_content_type_header(line: &[u8]) -> bool {
+    line.len() >= "Content-Type:".len() && line[..13].eq_ignore_ascii_case(b"Content-Type:")
+}
+
+/// End of a Content-Type field: its first line plus every WSP-continuation
+/// line that follows it.
+fn content_type_field_end(raw: &[u8], after_line: usize) -> usize {
+    let mut field_end = after_line;
+    while field_end < raw.len() {
+        let next_end = line_end(raw, field_end);
+        let next = &raw[field_end..next_end];
+        if next
+            .first()
+            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            field_end = next_end;
+        } else {
+            break;
+        }
+    }
+    field_end
 }
 
 /// A stored message is complete only when mail-parser reports no structural
@@ -235,8 +321,14 @@ fn valid_base64_body(part: &MessagePart) -> bool {
             continue;
         }
         // Padding must trail the payload, and every payload byte must be in
-        // the base64 alphabet; anything else means the body was truncated.
-        if padding > 0 || !matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/') {
+        // the base64 or URL-safe base64 alphabet (RFC 4648 §5); anything
+        // else means the body was truncated.
+        if padding > 0
+            || !matches!(
+                byte,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'-' | b'_'
+            )
+        {
             return false;
         }
         length += 1;
@@ -245,7 +337,36 @@ fn valid_base64_body(part: &MessagePart) -> bool {
 }
 
 fn part_text(part: &MessagePart) -> String {
-    charset::decode(part_charset(part).as_deref(), &part.decoded())
+    charset::decode(part_charset(part).as_deref(), &decoded_body(part))
+}
+
+// Some senders encode bodies with the URL-safe base64 alphabet (`-`/`_`);
+// mail-parser decodes only the standard alphabet and silently mis-decodes
+// the rest, so map `-`/`_` back before decoding. [`valid_base64_body`]
+// already accepted this body's alphabet and padding, so a decode error here
+// can only mean a bug; falling back to an empty body keeps parsing panic-free.
+fn decoded_body<'a>(part: &'a MessagePart<'a>) -> Cow<'a, [u8]> {
+    if part.encoding() != Encoding::Base64 {
+        return part.decoded();
+    }
+    let raw = part.raw_body();
+    if !raw.contains(&b'-') && !raw.contains(&b'_') {
+        return part.decoded();
+    }
+    let mapped: Vec<u8> = raw
+        .iter()
+        .filter(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .map(|&byte| match byte {
+            b'-' => b'+',
+            b'_' => b'/',
+            other => other,
+        })
+        .collect();
+    Cow::Owned(
+        base64::engine::general_purpose::STANDARD
+            .decode(&mapped)
+            .unwrap_or_default(),
+    )
 }
 
 fn part_charset(part: &MessagePart) -> Option<String> {
@@ -269,7 +390,7 @@ fn parsed_part(part: &MessagePart) -> ParsedPart {
         charset: part_charset(part),
         content_id: part.content_id().map(str::to_owned),
         file_name: part.attachment_name().map(str::to_owned),
-        body: part.decoded().into_owned(),
+        body: decoded_body(part).into_owned(),
     }
 }
 

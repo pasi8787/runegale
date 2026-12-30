@@ -281,9 +281,13 @@ fn hostile_fixture_suite_produces_no_network_reference() {
         while let Some(pos) = rest.find("src=\"") {
             let after = &rest[pos + 5..];
             let value = after.split('\"').next().unwrap_or_default();
+            // Browsers treat `\` like `/` in paths, so normalize before the
+            // check: `\evil…` and `/\evil…` are host-only and must not pass
+            // as relative paths.
+            let normalized = value.replace('\\', "/");
             assert!(
-                value == REMOTE_IMAGE_PLACEHOLDER
-                    || (value.starts_with('/') && !value.starts_with("//")),
+                normalized == REMOTE_IMAGE_PLACEHOLDER
+                    || (normalized.starts_with('/') && !normalized.starts_with("//")),
                 "fixture {name} img src escapes local placeholder ({value:?}): {out}"
             );
             rest = &after[value.len()..];
