@@ -162,7 +162,7 @@ impl From<StoreError> for ThreadsListError {
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ThreadsListCursorArg {
     pub latest_date_ms: i64,
     pub sync_order: i64,
@@ -204,13 +204,10 @@ const THREADS_LIST_PAGE_SIZE: u32 = 50;
 // into an unbounded store query.
 const THREADS_LIST_MAX_PAGE_SIZE: u32 = 200;
 
-/// One virtualized-list page of threads for an account (#64): newest first,
-/// keyset-paginated through `idx_threads_order`.
-#[tauri::command]
-pub fn threads_list(
-    state: State<'_, AppState>,
-    account_id: String,
-    location: Option<String>,
+fn threads_list_page(
+    state: &AppState,
+    account_id: &str,
+    location: Option<&str>,
     cursor: Option<ThreadsListCursorArg>,
     limit: Option<u32>,
 ) -> Result<ThreadsListPageDto, ThreadsListError> {
@@ -228,8 +225,8 @@ pub fn threads_list(
     // only ever return an empty page.
     let mut items = ThreadRepo::list_items(
         &state.db().lock().expect("db lock"),
-        &account_id,
-        location.as_deref(),
+        account_id,
+        location,
         page_limit + 1,
         page_cursor.as_ref(),
     )?;
@@ -247,6 +244,19 @@ pub fn threads_list(
         items: items.iter().map(ThreadListItemDto::from).collect(),
         next_cursor,
     })
+}
+
+/// One virtualized-list page of threads for an account (#64): newest first,
+/// keyset-paginated through `idx_threads_order`.
+#[tauri::command]
+pub fn threads_list(
+    state: State<'_, AppState>,
+    account_id: String,
+    location: Option<String>,
+    cursor: Option<ThreadsListCursorArg>,
+    limit: Option<u32>,
+) -> Result<ThreadsListPageDto, ThreadsListError> {
+    threads_list_page(&state, &account_id, location.as_deref(), cursor, limit)
 }
 
 /// One account's result of an immediate incremental check (#62).
@@ -686,3 +696,105 @@ fn header_values(parsed: &ParsedMessage, name: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runegale_domain::{Account, AccountStatus, Provider};
+    use runegale_store::{AccountRepo, ThreadRecord, ThreadRepo};
+    use tempfile::TempDir;
+
+    /// Command-level harness: the real `AppState` over a temp data dir, so
+    /// these tests drive the same page derivation the IPC command uses.
+    fn harness() -> (TempDir, AppState) {
+        let dir = TempDir::new().expect("temp dir");
+        let state = AppState::new(dir.path()).expect("app state");
+        (dir, state)
+    }
+
+    fn seed_threads(state: &AppState, account_id: &str, count: usize) {
+        let conn = state.db().lock().expect("db lock");
+        AccountRepo::upsert(
+            &conn,
+            &Account {
+                id: account_id.to_owned(),
+                provider: Provider::Gmail,
+                email: format!("{account_id}@example.com"),
+                display_name: account_id.to_uppercase(),
+                status: AccountStatus::UpToDate,
+            },
+        )
+        .expect("seed account");
+        for index in 0..count {
+            ThreadRepo::upsert(
+                &conn,
+                &ThreadRecord {
+                    id: format!("thread-{index}"),
+                    account_id: account_id.to_owned(),
+                    provider_thread_id: format!("prov-thread-{index}"),
+                    subject: format!("Subject {index}"),
+                    snippet: format!("Snippet {index}"),
+                    // Distinct dates keep the keyset cursor unambiguous.
+                    latest_date_ms: 1_700_000_000_000 - i64::try_from(index).expect("fits"),
+                    sync_order: i64::try_from(index).expect("fits"),
+                },
+            )
+            .expect("seed thread");
+        }
+    }
+
+    #[test]
+    fn threads_list_exactly_at_page_limit_advertises_no_cursor() {
+        let (_dir, state) = harness();
+        seed_threads(&state, "acc-1", THREADS_LIST_PAGE_SIZE as usize);
+
+        let page = threads_list_page(&state, "acc-1", None, None, None).expect("page");
+
+        assert_eq!(page.items.len(), THREADS_LIST_PAGE_SIZE as usize);
+        // The boundary #81 pins: total == page_limit, so the probe row does
+        // not exist and no cursor may be advertised.
+        assert_eq!(page.next_cursor, None);
+    }
+
+    #[test]
+    fn threads_list_one_row_past_page_limit_advertises_cursor_that_drains() {
+        let (_dir, state) = harness();
+        seed_threads(&state, "acc-1", THREADS_LIST_PAGE_SIZE as usize + 1);
+
+        let first = threads_list_page(&state, "acc-1", None, None, None).expect("first page");
+        assert_eq!(first.items.len(), THREADS_LIST_PAGE_SIZE as usize);
+        let last = first.items.last().expect("last item");
+        let cursor = first
+            .next_cursor
+            .expect("cursor when a row remains past the page");
+        assert_eq!(cursor.latest_date_ms, last.latest_date_ms);
+        // Seeded sync_order equals the thread index, so the cursor must
+        // carry the last row's ordering key, not the first.
+        assert_eq!(cursor.sync_order, THREADS_LIST_PAGE_SIZE as i64 - 1);
+
+        let second =
+            threads_list_page(&state, "acc-1", None, Some(cursor), None).expect("second page");
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(
+            second.items[0].id,
+            format!("thread-{}", THREADS_LIST_PAGE_SIZE)
+        );
+        assert_eq!(second.next_cursor, None);
+    }
+
+    #[test]
+    fn threads_list_short_final_page_stops_advertising_a_cursor() {
+        let (_dir, state) = harness();
+        seed_threads(&state, "acc-1", 12);
+
+        let first = threads_list_page(&state, "acc-1", None, None, Some(10)).expect("first page");
+        assert_eq!(first.items.len(), 10);
+        let cursor = first
+            .next_cursor
+            .expect("cursor while rows remain past the page");
+
+        let second =
+            threads_list_page(&state, "acc-1", None, Some(cursor), Some(10)).expect("second page");
+        assert_eq!(second.items.len(), 2);
+        assert_eq!(second.next_cursor, None);
+    }
+}
