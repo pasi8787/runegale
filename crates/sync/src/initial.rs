@@ -960,7 +960,11 @@ impl MimeBuilder {
                 let (decoded, transfer_encoding) = decode_inline_body(&bytes, part)?;
                 // #69: keep the Content-Id header so `cid:` references in the
                 // HTML body can be resolved against the stored parts later.
+                // The value lands verbatim in the rebuilt MIME header block,
+                // so folds must be stripped or a crafted value could inject
+                // extra header lines.
                 if let Some(content_id) = find_header(&part.headers, "Content-Id") {
+                    let content_id = content_id.replace(['\r', '\n'], "");
                     out.push_str(&format!("Content-Id: {content_id}\n"));
                 }
                 out.push_str(&format!(
@@ -1068,9 +1072,8 @@ mod tests {
         assert_eq!(C1_PACE, Duration::from_secs(1));
     }
 
-    #[test]
-    fn inline_parts_keep_their_content_id_header() {
-        let root = MessagePart {
+    fn inline_cid_root(content_id: &str) -> MessagePart {
+        MessagePart {
             part_id: None,
             mime_type: Some("multipart/mixed".to_string()),
             filename: None,
@@ -1095,7 +1098,7 @@ mod tests {
                     filename: None,
                     headers: vec![MessageHeader {
                         name: "Content-Id".to_string(),
-                        value: "<logo@example.com>".to_string(),
+                        value: content_id.to_string(),
                     }],
                     body: Some(MessageBodyData {
                         attachment_id: None,
@@ -1105,7 +1108,12 @@ mod tests {
                     parts: Vec::new(),
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn inline_parts_keep_their_content_id_header() {
+        let root = inline_cid_root("<logo@example.com>");
         let (mime, parts) = build_mime_and_parts(&[], &root).expect("build mime");
         assert!(
             mime.contains("Content-Id: <logo@example.com>"),
@@ -1113,5 +1121,26 @@ mod tests {
         );
         assert_eq!(parts.len(), 2);
         assert!(!parts[1].is_attachment);
+    }
+
+    #[test]
+    fn content_id_folds_cannot_inject_headers() {
+        // Gmail hands header values back verbatim; a crafted Content-Id
+        // carrying a fold must stay inside its own header line of the
+        // rebuilt MIME instead of adding lines.
+        let root = inline_cid_root("<logo@example.com>\r\nX-Injected: evil");
+        let (mime, _) = build_mime_and_parts(&[], &root).expect("build mime");
+        assert!(
+            mime.contains("Content-Id: <logo@example.com>X-Injected: evil\n"),
+            "folds are stripped so the value stays on one line: {mime}"
+        );
+        assert!(
+            !mime.contains("\r"),
+            "no carriage returns in stored MIME: {mime}"
+        );
+        assert!(
+            !mime.contains("\nX-Injected"),
+            "no injected header line: {mime}"
+        );
     }
 }
