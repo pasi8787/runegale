@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { ThreadBodiesDto, ThreadMessageDto } from "../../ipc/client";
@@ -290,6 +290,81 @@ describe("ReadingPane", () => {
     });
     await screen.findByTestId("message-frame");
     expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+  });
+
+  it("stale_body_fetch_rejection_after_reselect_does_not_clobber_parsed_render", async () => {
+    const pendingMessage = [
+      makeMessage({ id: "msg-1", status: "pending", body_html: null }),
+    ];
+    const parsedMessage = [makeMessage({ id: "msg-1" })];
+    const deferredFetches: Array<{
+      resolve: (value: ThreadBodiesDto) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    vi.mocked(fetchThreadBodies).mockImplementation(
+      () =>
+        new Promise<ThreadBodiesDto>((resolve, reject) => {
+          deferredFetches.push({ resolve, reject });
+        }),
+    );
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(pendingMessage) // open acc-1/prov-thr-1
+      .mockResolvedValueOnce(parsedMessage) // switch to B: cached, no fetch
+      .mockResolvedValueOnce(pendingMessage) // re-enter acc-1/prov-thr-1
+      .mockResolvedValue(parsedMessage); // revision bump and later refreshes
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-pending");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1); // Fetch1 in flight
+
+    // Leave to a cached thread, then re-enter the same selection: the guard
+    // resets and Fetch2 starts while Fetch1 is still in flight.
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-b" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-frame");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-pending");
+    await waitFor(() => expect(fetchThreadBodies).toHaveBeenCalledTimes(2));
+    expect(getThread).toHaveBeenCalledTimes(3);
+
+    // A prefetch delivery bumps the revision: the pane refreshes to the
+    // parsed render without a new fetch (the guard holds).
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={1} />,
+    );
+    await screen.findByTestId("message-frame");
+    await waitFor(() => expect(getThread).toHaveBeenCalledTimes(4));
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
+
+    // Fetch1 (started before the round trip) rejects late. Its completion is
+    // superseded by Fetch2, so it must not clobber the parsed render.
+    await act(async () => {
+      deferredFetches[0].reject({
+        code: "quota",
+        message: "quota backpressure exhausted",
+      });
+    });
+    expect(screen.getByTestId("message-frame")).toBeTruthy();
+    expect(screen.queryByTestId("reading-pane-error")).toBeNull();
+
+    // The current fetch still completes normally.
+    await act(async () => {
+      deferredFetches[1].resolve({
+        account_id: "acc-1",
+        provider_thread_id: "prov-thr-1",
+        outcome: "fetched",
+        messages: 1,
+      });
+    });
+    await screen.findByTestId("message-frame");
+    expect(screen.queryByTestId("reading-pane-error")).toBeNull();
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
+    expect(getThread).toHaveBeenCalledTimes(5);
   });
 
   it("account_switch_with_same_thread_id_refetches_bodies", async () => {

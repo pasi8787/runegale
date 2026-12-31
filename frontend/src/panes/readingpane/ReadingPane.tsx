@@ -102,6 +102,11 @@ export function ReadingPane({
   // two accounts can share a provider thread id.
   const bodyFetchAttemptedRef = useRef(false);
   const selectionKeyRef = useRef<string | null>(null);
+  // Monotonic across fetch attempts: a completion only applies while it is
+  // still the newest attempt. Needed because leaving and re-entering the
+  // same selection restarts the fetch, and the re-entered key passes the
+  // key gate while the older in-flight fetch is still pending.
+  const bodyFetchAttemptRef = useRef(0);
 
   useEffect(() => {
     if (threadId === null) {
@@ -129,17 +134,25 @@ export function ReadingPane({
         );
         if (needsBodies && !bodyFetchAttemptedRef.current) {
           bodyFetchAttemptedRef.current = true;
+          const attempt = ++bodyFetchAttemptRef.current;
           fetchThreadBodies(accountId, threadId)
             .then(() => {
               // Gated on the selection key, not the run's `cancelled` flag:
               // a bodiesRevision bump (any prefetch delivery) re-runs this
               // effect and would otherwise swallow this completion, leaving
-              // the pane on "not fetched yet" until re-selection.
+              // the pane on "not fetched yet" until re-selection. The attempt
+              // check drops completions superseded by a newer fetch of the
+              // same key (A→B→A), which the key alone cannot see.
               if (selectionKeyRef.current !== selectionKey) return;
+              if (bodyFetchAttemptRef.current !== attempt) return;
               setReloadToken((token) => token + 1);
             })
             .catch((err: unknown) => {
+              // Same gates as the success path, but terminal there: a stale
+              // rejection would clobber a newer render with no reloadToken
+              // bump to recover, stranding the pane on the error.
               if (selectionKeyRef.current !== selectionKey) return;
+              if (bodyFetchAttemptRef.current !== attempt) return;
               setMessages(null);
               setError(asAccountError(err));
             });
