@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
-import type { ThreadMessageDto } from "../../ipc/client";
+import type { ThreadBodiesDto, ThreadMessageDto } from "../../ipc/client";
 import { fetchThreadBodies, getThread } from "../../ipc/client";
 import { ReadingPane } from "./ReadingPane";
 
@@ -253,6 +253,63 @@ describe("ReadingPane", () => {
     const srcdoc = screen.getByTestId("message-frame").getAttribute("srcdoc") ?? "";
     expect(srcdoc).toContain("new body");
     expect(srcdoc).not.toContain("old");
+  });
+
+  it("bodies_revision_bump_mid_fetch_does_not_swallow_fetch_completion", async () => {
+    const pendingMessage = [
+      makeMessage({ id: "msg-1", status: "pending", body_html: null }),
+    ];
+    let resolveFetch: ((value: ThreadBodiesDto) => void) | null = null;
+    vi.mocked(fetchThreadBodies).mockReturnValue(
+      new Promise<ThreadBodiesDto>((resolve) => {
+        resolveFetch = resolve;
+      }),
+    );
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(pendingMessage)
+      .mockResolvedValueOnce(pendingMessage)
+      .mockResolvedValue([makeMessage({ id: "msg-1" })]);
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-pending");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+
+    // A prefetch delivery for other threads bumps the revision while the
+    // on-open fetch is still in flight; the pane must not strand on the
+    // pending note when the fetch later completes.
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={1} />,
+    );
+    await waitFor(() => expect(getThread).toHaveBeenCalledTimes(2));
+    resolveFetch?.({
+      account_id: "acc-1",
+      provider_thread_id: "prov-thr-1",
+      outcome: "fetched",
+      messages: 1,
+    });
+    await screen.findByTestId("message-frame");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+  });
+
+  it("account_switch_with_same_thread_id_refetches_bodies", async () => {
+    const pendingMessage = [
+      makeMessage({ id: "msg-1", status: "pending", body_html: null }),
+    ];
+    vi.mocked(getThread).mockResolvedValue(pendingMessage);
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" />,
+    );
+    await screen.findByTestId("message-pending");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+    expect(fetchThreadBodies).toHaveBeenCalledWith("acc-1", "prov-thr-1");
+
+    // Two active accounts can expose the same provider thread id; the
+    // switch must reset the per-selection fetch guard.
+    rerender(<ReadingPane accountId="acc-2" threadId="prov-thr-1" />);
+    await waitFor(() => expect(fetchThreadBodies).toHaveBeenCalledTimes(2));
+    expect(fetchThreadBodies).toHaveBeenLastCalledWith("acc-2", "prov-thr-1");
+    expect(getThread).toHaveBeenCalledWith("acc-2", "prov-thr-1");
   });
 
   it("fetch_error_surfaces_with_a_retry_that_refetches", async () => {

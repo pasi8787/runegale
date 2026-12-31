@@ -96,22 +96,24 @@ export function ReadingPane({
   const [error, setError] = useState<AccountError | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [rawVisible, setRawVisible] = useState<Record<string, boolean>>({});
-  // One on-open fetch attempt per selection: a failed attempt resurfaces
-  // as an error whose retry button clears the guard, and a still-pending
-  // result must not loop.
+  // One on-open fetch attempt per (account, thread) selection: a failed
+  // attempt resurfaces as an error whose retry button clears the guard, and
+  // a still-pending result must not loop. Keyed on the composite id because
+  // two accounts can share a provider thread id.
   const bodyFetchAttemptedRef = useRef(false);
-  const selectedThreadRef = useRef<string | null>(null);
+  const selectionKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (threadId === null) {
       setMessages(null);
       setError(null);
       bodyFetchAttemptedRef.current = false;
-      selectedThreadRef.current = null;
+      selectionKeyRef.current = null;
       return;
     }
-    if (selectedThreadRef.current !== threadId) {
-      selectedThreadRef.current = threadId;
+    const selectionKey = `${accountId}\u0000${threadId}`;
+    if (selectionKeyRef.current !== selectionKey) {
+      selectionKeyRef.current = selectionKey;
       bodyFetchAttemptedRef.current = false;
     }
     let cancelled = false;
@@ -129,11 +131,15 @@ export function ReadingPane({
           bodyFetchAttemptedRef.current = true;
           fetchThreadBodies(accountId, threadId)
             .then(() => {
-              if (cancelled) return;
+              // Gated on the selection key, not the run's `cancelled` flag:
+              // a bodiesRevision bump (any prefetch delivery) re-runs this
+              // effect and would otherwise swallow this completion, leaving
+              // the pane on "not fetched yet" until re-selection.
+              if (selectionKeyRef.current !== selectionKey) return;
               setReloadToken((token) => token + 1);
             })
             .catch((err: unknown) => {
-              if (cancelled) return;
+              if (selectionKeyRef.current !== selectionKey) return;
               setMessages(null);
               setError(asAccountError(err));
             });
