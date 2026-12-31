@@ -13,6 +13,7 @@ runegale-mailcore = { path = "../crates/mailcore" }
 runegale-store = { path = "../crates/store" }
 runegale-sync = { path = "../crates/sync" }
 base64 = "0.23"
+dirs = "7"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

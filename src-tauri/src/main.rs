@@ -4,7 +4,7 @@ mod commands;
 mod events;
 mod state;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tauri::Manager;
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
@@ -19,17 +19,16 @@ const LOG_MAX_FILES: usize = 30;
 const LOG_DEFAULT_FILTER: &str = "info";
 
 fn main() {
+    let context = tauri::generate_context!();
+    // Resolve the data directory and initialize logging before the builder,
+    // so failures ahead of setup (plugin init, context preparation) are
+    // logged too.
+    let data_dir =
+        app_data_dir(context.config()).expect("app data directory could not be resolved");
+    let log_guard = init_tracing(&data_dir);
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .expect("app data directory could not be resolved");
-            let log_guard = init_tracing(&data_dir);
-            // Dropping the guard shuts the log worker down, so it has to be
-            // kept alive for the whole process; setup returns long before exit.
-            std::mem::forget(log_guard);
+        .setup(move |app| {
             let state = AppState::new(&data_dir)
                 .expect("account state could not be initialized; is the data directory writable?");
             state.engine().start_connected_accounts(app.handle());
@@ -47,8 +46,21 @@ fn main() {
             commands::thread_prefetch,
             commands::threads_list
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
+    // run() returns only after the event loop ends, i.e. on a clean exit;
+    // dropping the guard here signals the log worker to shut down and waits
+    // for it to flush, so buffered file lines survive a normal exit. (Crash
+    // exits lose whatever is still buffered, which is acceptable.)
+    drop(log_guard);
+}
+
+/// Mirrors `app.path().app_data_dir()` for configs without an
+/// `app > appDirectoriesOverride`: the platform data directory plus the
+/// config identifier. If an override is ever added to tauri.conf.json, this
+/// resolution must follow it or the log file and database will diverge.
+fn app_data_dir(config: &tauri::utils::config::Config) -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join(&config.identifier))
 }
 
 fn init_tracing(data_dir: &Path) -> WorkerGuard {
@@ -132,6 +144,8 @@ mod tests {
         let default = tracing::subscriber::set_default(subscriber);
         tracing::info!("runegale log sink smoke test");
         drop(default);
+        // Dropping the guard signals the worker to shut down and flush; this
+        // is the behavior main() relies on for a clean exit.
         drop(guard);
         let files = log_files(&dir);
         assert_eq!(files.len(), 1, "exactly one daily log file should exist");
