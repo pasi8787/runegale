@@ -165,8 +165,18 @@ impl SyncEngine {
         };
         for account in accounts {
             if account.status == AccountStatus::ReauthRequired {
+                tracing::info!(
+                    account_id = %account.id,
+                    status = account.status.as_str(),
+                    "sync startup: account skipped; re-authentication required"
+                );
                 continue;
             }
+            tracing::info!(
+                account_id = %account.id,
+                status = account.status.as_str(),
+                "sync startup: resuming account sync"
+            );
             self.start_account(app, account);
         }
     }
@@ -368,12 +378,19 @@ impl SyncEngine {
             error: None,
         };
         let mut budget = PREFETCH_MAX_THREADS;
+        let total_ids = ordered.len();
+        let mut already_cached = 0usize;
+        let mut processed = 0usize;
         for id in ordered {
             if budget == 0 {
                 break;
             }
             match self.thread_bodies_cached(account_id, &id).await {
-                Ok(Some(_)) => continue,
+                Ok(Some(_)) => {
+                    already_cached += 1;
+                    processed += 1;
+                    continue;
+                }
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(
@@ -390,10 +407,13 @@ impl SyncEngine {
                 .ensure_thread_bodies_with_policy(account_id, &id, api, policy)
                 .await
             {
-                Ok(outcome) => report.entries.push(PrefetchEntry {
-                    provider_thread_id: id,
-                    outcome,
-                }),
+                Ok(outcome) => {
+                    processed += 1;
+                    report.entries.push(PrefetchEntry {
+                        provider_thread_id: id,
+                        outcome,
+                    });
+                }
                 Err(error) => {
                     tracing::warn!(
                         error = %error,
@@ -405,6 +425,19 @@ impl SyncEngine {
                 }
             }
         }
+        let fetched = report
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.outcome, LazyFetchOutcome::Fetched { .. }))
+            .count();
+        tracing::info!(
+            account_id,
+            fetched,
+            cached = report.entries.len() - fetched,
+            already_cached,
+            deferred = total_ids - processed,
+            "thread body prefetch complete"
+        );
         Ok(report)
     }
 
@@ -458,8 +491,32 @@ impl SyncEngine {
             return Err(LazyFetchError::ReauthRequired);
         }
         let api = self.client_for(&account);
-        self.ensure_thread_bodies(account_id, provider_thread_id, &api)
-            .await
+        let outcome = self
+            .ensure_thread_bodies(account_id, provider_thread_id, &api)
+            .await;
+        match &outcome {
+            Ok(LazyFetchOutcome::Cached { messages }) => tracing::info!(
+                account_id,
+                provider_thread_id = %provider_thread_id,
+                outcome = "cached",
+                messages,
+                "thread body fetch complete"
+            ),
+            Ok(LazyFetchOutcome::Fetched { messages }) => tracing::info!(
+                account_id,
+                provider_thread_id = %provider_thread_id,
+                outcome = "fetched",
+                messages,
+                "thread body fetch complete"
+            ),
+            Err(error) => tracing::warn!(
+                account_id,
+                provider_thread_id = %provider_thread_id,
+                error = %error,
+                "thread body fetch failed"
+            ),
+        }
+        outcome
     }
 
     async fn ensure_thread_bodies<A: GmailApi>(

@@ -40,3 +40,10 @@ RUNEGALE_GOOGLE_CLIENT_ID=<client-id> \
   `beforeDevCommand`/`beforeBuildCommand` in `src-tauri/tauri.conf.json`.
 - Rust workspace crates: `crates/*` plus `src-tauri`. Test them with
   `cargo test -p runegale-gmail -p runegale-store` etc.
+
+### Logging and troubleshooting
+
+The app writes structured logs to the console and to a daily-rotating file in
+the platform app data directory (next to `runegale.sqlite3`). See
+[`docs/logging.md`](docs/logging.md) for locations, levels, and how to read
+sync lifecycle events.

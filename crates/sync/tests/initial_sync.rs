@@ -5,6 +5,7 @@
 //! persisted cursor rather than restarting.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::sync::Mutex;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -20,9 +21,60 @@ use runegale_sync::{
     IncrementalSync, InitialCursor, InitialPhase, InitialSync, PollOutcome, ProgressEvent,
     ProgressSink, SyncError, SyncPoller,
 };
+use tracing_subscriber::fmt::MakeWriter;
 
 const ACCOUNT_ID: &str = "acct-1";
 const NOW: i64 = 1_700_000_000_000;
+
+// ---------------------------------------------------------------------------
+// Log capture
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct SharedLog(std::sync::Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct LogFactory(SharedLog);
+
+impl<'a> MakeWriter<'a> for LogFactory {
+    type Writer = SharedLog;
+
+    fn make_writer(&'a self) -> SharedLog {
+        self.0.clone()
+    }
+}
+
+// tracing-core resolves a callsite's interest through the dispatcher current
+// on the thread that first registers the callsite. With only a thread-local
+// default, a concurrent test on another thread resolves to `Dispatch::none()`
+// and its `Interest::never()` sticks to the shared callsite, dropping this
+// thread's events. A global default keeps those lookups resolving to a real
+// subscriber. Assertions read the thread-local buffer, which only receives
+// events dispatched on this test's thread.
+fn capture_tracing() -> (SharedLog, tracing::subscriber::DefaultGuard) {
+    let log = SharedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(LogFactory(log.clone()))
+        .finish();
+    let global_sub = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(LogFactory(SharedLog::default()))
+        .finish();
+    let _ = tracing::subscriber::set_global_default(global_sub);
+    let guard = tracing::subscriber::set_default(subscriber);
+    (log, guard)
+}
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -780,54 +832,7 @@ async fn replaying_a_completed_batch_is_idempotent() {
 
 #[tokio::test]
 async fn phase_logs_record_elapsed_ms() {
-    use std::io::Write;
-
-    use tracing::subscriber::set_default;
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct SharedLog(std::sync::Arc<Mutex<Vec<u8>>>);
-
-    impl Write for SharedLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    struct LogFactory(SharedLog);
-
-    impl<'a> MakeWriter<'a> for LogFactory {
-        type Writer = SharedLog;
-
-        fn make_writer(&'a self) -> SharedLog {
-            self.0.clone()
-        }
-    }
-
-    let log = SharedLog::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(LogFactory(log.clone()))
-        .finish();
-    // tracing-core resolves a callsite's interest through the dispatcher current
-    // on the thread that first registers the callsite. With only a thread-local
-    // default, a concurrent test on another thread resolves to `Dispatch::none()`
-    // and its `Interest::never()` sticks to the shared callsite, dropping this
-    // thread's events. A global default keeps those lookups resolving to a real
-    // subscriber. Assertions read the thread-local buffer, which only receives
-    // events dispatched on this test's thread.
-    let global_log = SharedLog::default();
-    let global_sub = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(LogFactory(global_log.clone()))
-        .finish();
-    let _ = tracing::subscriber::set_global_default(global_sub);
-    let _guard = set_default(subscriber);
+    let (log, guard) = capture_tracing();
 
     let mut db = setup();
     let sink = NullSink;
@@ -840,7 +845,7 @@ async fn phase_logs_record_elapsed_ms() {
     }
     .await;
     assert_eq!(report.threads_indexed, 1);
-    drop(_guard);
+    drop(guard);
 
     let captured = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
     for marker in [
@@ -855,6 +860,61 @@ async fn phase_logs_record_elapsed_ms() {
         assert!(
             line.contains("elapsed_ms="),
             "log line for '{marker}' must include elapsed_ms: {line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn phase_c_progress_logs_are_throttled() {
+    let (log, guard) = capture_tracing();
+
+    let mut db = setup();
+    // 500 phase-C commits dominate this test's runtime. Fastest journal + no
+    // fsync keeps it from holding a core long enough to skew the wall-clock gap
+    // assertions in phase_c_bursts_the_head_of_the_list_and_paces_the_rest when
+    // tests run concurrently. Durability is irrelevant for a log-only assertion.
+    db.conn
+        .pragma_update(None, "journal_mode", "MEMORY")
+        .expect("test db journal_mode pragma");
+    db.conn
+        .pragma_update(None, "synchronous", "OFF")
+        .expect("test db synchronous pragma");
+    let sink = NullSink;
+    let ids: Vec<String> = (0..500).map(|index| format!("t{index}")).collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", 500)
+        .with_thread_ids(&id_refs);
+
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_background_pace(std::time::Duration::ZERO)
+            .with_burst_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("sync should succeed")
+    };
+    assert_eq!(report.threads_indexed, 500);
+    drop(guard);
+
+    let captured = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
+    let progress: Vec<&str> = captured
+        .lines()
+        .filter(|line| line.contains("initial sync phase C progress"))
+        .collect();
+    assert_eq!(
+        progress.len(),
+        1,
+        "expected exactly one throttled progress line, got {progress:#?}\ncaptured: {captured}"
+    );
+    let line = progress[0];
+    for field in [
+        "phase=\"thread_metadata\"",
+        "threads_enriched=500",
+        "threads_remaining=0",
+        "elapsed_ms=",
+    ] {
+        assert!(
+            line.contains(field),
+            "progress line must include {field}: {line}"
         );
     }
 }

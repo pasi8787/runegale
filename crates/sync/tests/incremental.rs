@@ -1270,6 +1270,97 @@ async fn check_now_runs_off_schedule_and_bypasses_backoff() {
 }
 
 #[tokio::test]
+async fn poll_lifecycle_outcomes_are_logged() {
+    use std::io::Write;
+
+    use tracing::subscriber::set_default;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct SharedLog(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct LogFactory(SharedLog);
+
+    impl<'a> MakeWriter<'a> for LogFactory {
+        type Writer = SharedLog;
+
+        fn make_writer(&'a self) -> SharedLog {
+            self.0.clone()
+        }
+    }
+
+    let log = SharedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(LogFactory(log.clone()))
+        .finish();
+    // A global default keeps callsite interest resolution alive for
+    // concurrent tests on other threads; the thread-local default captures
+    // this thread's events only.
+    let global_sub = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(LogFactory(SharedLog::default()))
+        .finish();
+    let _ = tracing::subscriber::set_global_default(global_sub);
+    let guard = set_default(subscriber);
+
+    // No history cursor yet: the poll must defer to the initial sync.
+    let mut db = setup();
+    let fake = FakeGmailApi::new();
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::NeedsInitialSync));
+
+    // Empty history batch: healthy, nothing to apply.
+    fake.with_profile("history-42", 0);
+    seed_initial(&mut db, &fake).await;
+    fake.queue_history(page(vec![], "history-43"));
+    let outcome = tick(&fake, &mut db, NOW).await;
+    assert!(matches!(outcome, PollOutcome::UpToDate));
+
+    // Next tick lands inside the schedule window.
+    let outcome = tick(&fake, &mut db, NOW + 29_999).await;
+    assert!(matches!(outcome, PollOutcome::NotDue { .. }));
+
+    // Persisted backoff window is still active.
+    SyncStateRepo::set_backoff_until(&db.conn, ACCOUNT_ID, Some(NOW + 3_600_000))
+        .expect("set backoff window");
+    let outcome = tick(&fake, &mut db, NOW + 60_000).await;
+    assert!(matches!(outcome, PollOutcome::BackingOff { .. }));
+
+    drop(guard);
+    let captured = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
+    for (marker, field) in [
+        ("initial sync required", "reason=\"missing-history-cursor\""),
+        (
+            "incremental poll found no new changes",
+            "history_id=history-43",
+        ),
+        ("not due yet", "next_poll_at_ms="),
+        ("backoff window active", "backoff_until_ms="),
+    ] {
+        let line = captured
+            .lines()
+            .find(|line| line.contains(marker))
+            .unwrap_or_else(|| panic!("missing log line for '{marker}', captured: {captured}"));
+        assert!(
+            line.contains(field),
+            "log line for '{marker}' must include {field}: {line}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn poll_interval_respects_60s_bound() {
     assert_eq!(POLL_INTERVAL_MS, 30_000);
     const { assert!(POLL_INTERVAL_MS <= MAX_POLL_INTERVAL_MS) };

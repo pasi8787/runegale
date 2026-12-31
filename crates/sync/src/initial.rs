@@ -98,6 +98,10 @@ const C0_PACE: Duration = Duration::from_millis(250);
 // ~2,000 units of headroom (~33% of the budget) remain on the burst
 // minute; quota-aware retry is the hard limiter.
 const C1_PACE: Duration = Duration::from_secs(1);
+// Phase C can enrich thousands of threads at roughly one thread per second,
+// so a progress line every 500 threads keeps long syncs observable without
+// flooding the log.
+const PHASE_C_PROGRESS_EVERY: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressEvent {
@@ -649,6 +653,16 @@ async fn run_phase_c<A: GmailApi>(
             fetched,
             total_estimate,
         });
+        if fetched.is_multiple_of(PHASE_C_PROGRESS_EVERY) {
+            tracing::info!(
+                account_id,
+                phase = "thread_metadata",
+                elapsed_ms = start.elapsed().as_millis(),
+                threads_enriched = fetched,
+                threads_remaining = total_estimate.saturating_sub(fetched),
+                "initial sync phase C progress"
+            );
+        }
     }
     let tx = conn.transaction()?;
     let progress = ProgressState {
