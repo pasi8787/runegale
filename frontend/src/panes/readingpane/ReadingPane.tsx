@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { t } from "../../i18n";
 import {
   asAccountError,
+  fetchThreadBodies,
   getThread,
   type AccountError,
   type InlineImageDto,
@@ -80,27 +81,63 @@ export interface ReadingPaneProps {
   accountId: string;
   // Provider thread id, exactly as the thread list selects it.
   threadId: string | null;
+  // Bumped whenever newly arrived bodies (e.g. a scroll prefetch) may
+  // change what this pane should render, so an open pane refreshes
+  // without re-selection.
+  bodiesRevision?: number;
 }
 
-export function ReadingPane({ accountId, threadId }: ReadingPaneProps) {
+export function ReadingPane({
+  accountId,
+  threadId,
+  bodiesRevision = 0,
+}: ReadingPaneProps) {
   const [messages, setMessages] = useState<ThreadMessageDto[] | null>(null);
   const [error, setError] = useState<AccountError | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [rawVisible, setRawVisible] = useState<Record<string, boolean>>({});
+  // One on-open fetch attempt per selection: a failed attempt resurfaces
+  // as an error whose retry button clears the guard, and a still-pending
+  // result must not loop.
+  const bodyFetchAttemptedRef = useRef(false);
+  const selectedThreadRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (threadId === null) {
       setMessages(null);
       setError(null);
+      bodyFetchAttemptedRef.current = false;
+      selectedThreadRef.current = null;
       return;
+    }
+    if (selectedThreadRef.current !== threadId) {
+      selectedThreadRef.current = threadId;
+      bodyFetchAttemptedRef.current = false;
     }
     let cancelled = false;
     setRawVisible({});
+    setMessages(null);
     getThread(accountId, threadId)
       .then((list) => {
         if (cancelled) return;
         setMessages(list);
         setError(null);
+        const needsBodies = list.some(
+          (message) => message.status === "pending",
+        );
+        if (needsBodies && !bodyFetchAttemptedRef.current) {
+          bodyFetchAttemptedRef.current = true;
+          fetchThreadBodies(accountId, threadId)
+            .then(() => {
+              if (cancelled) return;
+              setReloadToken((token) => token + 1);
+            })
+            .catch((err: unknown) => {
+              if (cancelled) return;
+              setMessages(null);
+              setError(asAccountError(err));
+            });
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -110,9 +147,10 @@ export function ReadingPane({ accountId, threadId }: ReadingPaneProps) {
     return () => {
       cancelled = true;
     };
-  }, [accountId, threadId, reloadToken]);
+  }, [accountId, threadId, reloadToken, bodiesRevision]);
 
   const retry = useCallback(() => {
+    bodyFetchAttemptedRef.current = false;
     setReloadToken((token) => token + 1);
   }, []);
 

@@ -16,6 +16,24 @@ beforeAll(() => {
       return 320;
     },
   });
+  // Every element spans the viewport, so collectThreadIds() sees the
+  // rendered rows as visible and the scroll prefetch has work to do.
+  Object.defineProperty(Element.prototype, "getBoundingClientRect", {
+    configurable: true,
+    value() {
+      return {
+        top: 0,
+        left: 0,
+        right: 320,
+        bottom: 400,
+        width: 320,
+        height: 400,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      };
+    },
+  });
 });
 
 vi.mock("./ipc/client", () => ({
@@ -24,6 +42,7 @@ vi.mock("./ipc/client", () => ({
   getThread: vi.fn(),
   listThreads: vi.fn(),
   prefetchThreadBodies: vi.fn(),
+  fetchThreadBodies: vi.fn(),
   reconnectAccount: vi.fn(),
   checkNow: vi.fn(),
   onSyncProgress: vi.fn(() => Promise.resolve(() => {})),
@@ -43,6 +62,7 @@ vi.mock("./ipc/client", () => ({
 
 import {
   addGmailAccount,
+  fetchThreadBodies,
   getThread,
   listAccounts,
   listThreads,
@@ -51,6 +71,7 @@ import {
   checkNow,
   onSyncProgress,
   onAccountStatus,
+  type ThreadBodiesDto,
 } from "./ipc/client";
 import { App } from "./App";
 
@@ -87,6 +108,7 @@ describe("App", () => {
     vi.mocked(getThread).mockReset();
     vi.mocked(listThreads).mockReset();
     vi.mocked(prefetchThreadBodies).mockReset();
+    vi.mocked(fetchThreadBodies).mockReset();
     vi.mocked(reconnectAccount).mockReset();
     vi.mocked(checkNow).mockReset();
     vi.mocked(checkNow).mockResolvedValue({ account_id: "", outcome: "ok" });
@@ -100,6 +122,12 @@ describe("App", () => {
     vi.mocked(prefetchThreadBodies).mockResolvedValue({
       entries: [],
       error: null,
+    });
+    vi.mocked(fetchThreadBodies).mockResolvedValue({
+      account_id: "acc-1",
+      provider_thread_id: "prov-1",
+      outcome: "fetched",
+      messages: 1,
     });
   });
 
@@ -250,6 +278,119 @@ describe("App", () => {
     expect(
       screen.getAllByTestId("thread-row").map((row) => row.dataset.threadId),
     ).toEqual(["prov-1", "prov-2"]);
+  });
+
+  it("opening_a_thread_triggers_the_lazy_body_fetch_and_renders_it", async () => {
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads).mockResolvedValue({
+      items: [threadItem],
+      next_cursor: null,
+    });
+    vi.mocked(getThread)
+      .mockResolvedValueOnce([
+        {
+          id: "msg-1",
+          senders: [],
+          recipients: [],
+          subject: "Hello there",
+          date_ms: 1_700_000_000_000,
+          snippet: "",
+          status: "pending",
+          body_html: null,
+          body_plain: null,
+          inline_images: [],
+          attachments: [],
+          raw_text: null,
+        },
+      ])
+      .mockResolvedValue([
+        {
+          id: "msg-1",
+          senders: [],
+          recipients: [],
+          subject: "Hello there",
+          date_ms: 1_700_000_000_000,
+          snippet: "",
+          status: "parsed",
+          body_html: "<p>fetched body</p>",
+          body_plain: null,
+          inline_images: [],
+          attachments: [],
+          raw_text: null,
+        },
+      ]);
+    render(<App />);
+    fireEvent.click(await screen.findByTestId("thread-row"));
+    const frame = await screen.findByTestId("message-frame");
+    expect(frame.getAttribute("srcdoc")).toContain("fetched body");
+    expect(fetchThreadBodies).toHaveBeenCalledWith(account.id, "prov-1");
+    expect(getThread).toHaveBeenCalledTimes(2);
+  });
+
+  it("prefetched_bodies_refresh_an_open_pane_without_reselection", async () => {
+    vi.mocked(listAccounts).mockResolvedValue([account]);
+    vi.mocked(listThreads).mockResolvedValue({
+      items: [threadItem],
+      next_cursor: null,
+    });
+    // The on-open fetch is still in flight; the prefetch batch is what
+    // actually delivers the bodies, and the revision bump alone must
+    // refresh the open pane.
+    const openFetch = new Promise<ThreadBodiesDto>(() => {});
+    vi.mocked(fetchThreadBodies).mockImplementation(() => openFetch);
+    vi.mocked(prefetchThreadBodies).mockResolvedValue({
+      entries: [
+        {
+          provider_thread_id: "prov-1",
+          outcome: "fetched",
+          messages: 1,
+        },
+      ],
+      error: null,
+    });
+    vi.mocked(getThread)
+      .mockResolvedValueOnce([
+        {
+          id: "msg-1",
+          senders: [],
+          recipients: [],
+          subject: "Hello there",
+          date_ms: 1_700_000_000_000,
+          snippet: "",
+          status: "pending",
+          body_html: null,
+          body_plain: null,
+          inline_images: [],
+          attachments: [],
+          raw_text: null,
+        },
+      ])
+      .mockResolvedValue([
+        {
+          id: "msg-1",
+          senders: [],
+          recipients: [],
+          subject: "Hello there",
+          date_ms: 1_700_000_000_000,
+          snippet: "",
+          status: "parsed",
+          body_html: "<p>delivered by prefetch</p>",
+          body_plain: null,
+          inline_images: [],
+          attachments: [],
+          raw_text: null,
+        },
+      ]);
+    render(<App />);
+    fireEvent.click(await screen.findByTestId("thread-row"));
+    await screen.findByTestId("message-pending");
+    fireEvent.scroll(screen.getByTestId("thread-list-scroll"));
+    const frame = await screen.findByTestId("message-frame", undefined, {
+      timeout: 3000,
+    });
+    expect(frame.getAttribute("srcdoc")).toContain("delivered by prefetch");
+    expect(prefetchThreadBodies).toHaveBeenCalledWith(account.id, ["prov-1"]);
+    expect(getThread).toHaveBeenCalledTimes(2);
   });
 
   it("connect_failure_shows_error_code_without_crashing", async () => {

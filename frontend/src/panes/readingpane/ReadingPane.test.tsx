@@ -2,11 +2,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { ThreadMessageDto } from "../../ipc/client";
-import { getThread } from "../../ipc/client";
+import { fetchThreadBodies, getThread } from "../../ipc/client";
 import { ReadingPane } from "./ReadingPane";
 
 vi.mock("../../ipc/client", () => ({
   getThread: vi.fn(),
+  fetchThreadBodies: vi.fn(),
   asAccountError: (error: unknown) => {
     if (
       typeof error === "object" &&
@@ -47,6 +48,13 @@ function renderPane(messages: ThreadMessageDto[]) {
 describe("ReadingPane", () => {
   beforeEach(() => {
     vi.mocked(getThread).mockReset();
+    vi.mocked(fetchThreadBodies).mockReset();
+    vi.mocked(fetchThreadBodies).mockResolvedValue({
+      account_id: "acc-1",
+      provider_thread_id: "prov-thr-1",
+      outcome: "fetched",
+      messages: 1,
+    });
   });
 
   afterEach(cleanup);
@@ -161,6 +169,90 @@ describe("ReadingPane", () => {
     ]);
     expect(await screen.findByTestId("message-pending")).toBeTruthy();
     expect(screen.getByTestId("message-no-body")).toBeTruthy();
+  });
+
+  it("pending_messages_trigger_an_open_fetch_then_render", async () => {
+    vi.mocked(getThread)
+      .mockResolvedValueOnce([
+        makeMessage({ id: "msg-1", status: "pending", body_html: null }),
+      ])
+      .mockResolvedValue([makeMessage({ id: "msg-1" })]);
+    render(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+    // ADR 0009: opening an uncached thread fires exactly one lazy fetch,
+    // and the pane refreshes to the rendered body without re-selection.
+    await screen.findByTestId("message-pending");
+    await screen.findByTestId("message-frame");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+    expect(fetchThreadBodies).toHaveBeenCalledWith("acc-1", "prov-thr-1");
+    expect(getThread).toHaveBeenCalledTimes(2);
+  });
+
+  it("cached_and_terminal_messages_never_trigger_a_body_fetch", async () => {
+    renderPane([
+      makeMessage({ id: "msg-1" }),
+      makeMessage({ id: "msg-2", status: "no_body", body_html: null }),
+      makeMessage({
+        id: "msg-3",
+        status: "failed",
+        body_html: null,
+        raw_text: "raw",
+      }),
+    ]);
+    await screen.findAllByTestId("message");
+    expect(fetchThreadBodies).not.toHaveBeenCalled();
+    expect(getThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("open_fetch_failure_surfaces_error_and_retry_refetches_bodies", async () => {
+    const pendingMessage = [
+      makeMessage({ id: "msg-1", status: "pending", body_html: null }),
+    ];
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(pendingMessage)
+      .mockResolvedValueOnce(pendingMessage)
+      .mockResolvedValue([makeMessage({ id: "msg-1" })]);
+    vi.mocked(fetchThreadBodies).mockRejectedValueOnce({
+      code: "quota",
+      message: "quota backpressure exhausted",
+    });
+    render(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+    const error = await screen.findByTestId("reading-pane-error");
+    expect(error.textContent).toContain("quota");
+
+    vi.mocked(fetchThreadBodies).mockResolvedValue({
+      account_id: "acc-1",
+      provider_thread_id: "prov-thr-1",
+      outcome: "fetched",
+      messages: 1,
+    });
+    fireEvent.click(screen.getByTestId("reading-pane-retry"));
+    await screen.findByTestId("message-frame");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
+  });
+
+  it("bodies_revision_change_refreshes_the_open_pane", async () => {
+    vi.mocked(getThread)
+      .mockResolvedValueOnce([
+        makeMessage({ id: "msg-1", body_html: "<p>old</p>" }),
+      ])
+      .mockResolvedValue([
+        makeMessage({ id: "msg-1", body_html: "<p>new body</p>" }),
+      ]);
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-frame");
+    expect(getThread).toHaveBeenCalledTimes(1);
+
+    // Prefetch delivered bodies elsewhere: the revision bump must refresh
+    // the open pane without re-selection or restart.
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={1} />,
+    );
+    await waitFor(() => expect(getThread).toHaveBeenCalledTimes(2));
+    const srcdoc = screen.getByTestId("message-frame").getAttribute("srcdoc") ?? "";
+    expect(srcdoc).toContain("new body");
+    expect(srcdoc).not.toContain("old");
   });
 
   it("fetch_error_surfaces_with_a_retry_that_refetches", async () => {

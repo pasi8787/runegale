@@ -35,6 +35,7 @@ struct FakeState {
     threads: HashMap<String, Thread>,
     thread_script: VecDeque<Result<Thread, ApiError>>,
     get_thread_calls: Vec<String>,
+    get_thread_formats: Vec<MessageFormat>,
 }
 
 #[derive(Default)]
@@ -57,6 +58,10 @@ impl FakeGmailApi {
     fn get_thread_call_count(&self) -> usize {
         self.state.lock().unwrap().get_thread_calls.len()
     }
+
+    fn get_thread_formats(&self) -> Vec<MessageFormat> {
+        self.state.lock().unwrap().get_thread_formats.clone()
+    }
 }
 
 impl GmailApi for FakeGmailApi {
@@ -77,9 +82,10 @@ impl GmailApi for FakeGmailApi {
         unimplemented!("lazy fetch never calls list_threads")
     }
 
-    async fn get_thread(&self, id: &str, _format: MessageFormat) -> Result<Thread, ApiError> {
+    async fn get_thread(&self, id: &str, format: MessageFormat) -> Result<Thread, ApiError> {
         let mut st = self.state.lock().unwrap();
         st.get_thread_calls.push((*id).to_owned());
+        st.get_thread_formats.push(format);
         if let Some(result) = st.thread_script.pop_front() {
             return result;
         }
@@ -342,6 +348,9 @@ async fn uncached_thread_fetches_once_and_persists_bodies() {
         LazyFetchOutcome::Fetched { messages: 2 }
     );
     assert_eq!(fake.get_thread_call_count(), 1);
+    // ADR 0009: the on-open fetch must request the full payload, never a
+    // metadata-only variant.
+    assert_eq!(fake.get_thread_formats(), vec![MessageFormat::Full]);
     assert_eq!(raw_state(&db.conn, "msg-1"), "stored");
     assert_eq!(raw_state(&db.conn, "msg-2"), "stored");
     assert_eq!(body_of(&db.conn, "msg-1").as_deref(), Some("hello"));

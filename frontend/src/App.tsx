@@ -63,9 +63,10 @@ export function App() {
   const [connecting, setConnecting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [error, setError] = useState<AccountErrorInfo | null>(null);
-  // Newly arrived bodies only need a re-render so rendered rows can pick
-  // the cached content up; the revision is the signal itself.
-  const [, setBodiesRevision] = useState(0);
+  // Bodies arriving via prefetch bump this revision; the reading pane
+  // treats it as a refresh signal so an open pane picks the cached content
+  // up without re-selection.
+  const [bodiesRevision, setBodiesRevision] = useState(0);
   const [threads, setThreads] = useState<ThreadListItem[]>([]);
   const [threadsLoading, setThreadsLoading] = useState(false);
   const [threadsError, setThreadsError] = useState<ThreadsError | null>(null);
@@ -489,6 +490,7 @@ export function App() {
             <ReadingPane
               accountId={activeAccountId}
               threadId={selectedThreadId}
+              bodiesRevision={bodiesRevision}
             />
           )}
         </main>
