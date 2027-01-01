@@ -396,9 +396,7 @@ pub async fn thread_fetch_bodies(
         let account_id = account_id.clone();
         let provider_thread_id = provider_thread_id.clone();
         move || {
-            sync_runtime().block_on(
-                engine.fetch_thread_bodies(&account_id, &provider_thread_id),
-            )
+            sync_runtime().block_on(engine.fetch_thread_bodies(&account_id, &provider_thread_id))
         }
     })
     .await

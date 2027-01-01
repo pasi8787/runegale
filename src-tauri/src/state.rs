@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +14,8 @@ use runegale_gmail::vault::CredentialManagerVault;
 use runegale_store::{open_db, AccountRepo, ThreadRepo};
 use runegale_sync::{
     cached_thread_bodies, check_now_all, store_thread_bodies, AccountStatusEvents, CheckNowEntry,
-    InitialSync, LazyFetchOutcome, PollOutcome, SyncError, SyncPoller, TauriProgressSink,
+    InitialSync, LazyFetchOutcome, PollOutcome, ProgressSink, SyncError, SyncPoller,
+    TauriProgressSink,
 };
 use rusqlite::Connection;
 use tauri::AppHandle;
@@ -117,7 +118,12 @@ pub struct SyncEngine {
     // `Send` futures, so they cannot hold the commands' std mutex guard
     // across await points. WAL plus a busy timeout absorbs the write
     // contention with the commands' connection.
+    //
+    // The initial sync and every read-open path bypass this mutex with
+    // short-lived connections (#69): phase C paces one metadata call per
+    // second, so a held lock would strand on-open body fetches for hours.
     db: tokio::sync::Mutex<Connection>,
+    db_path: PathBuf,
     vault: Arc<CredentialManagerVault>,
     client_id: String,
     client_secret: String,
@@ -142,6 +148,7 @@ impl SyncEngine {
         conn.busy_timeout(DB_BUSY_TIMEOUT)?;
         Ok(Self {
             db: tokio::sync::Mutex::new(conn),
+            db_path: data_dir.join(DB_FILE_NAME),
             vault: Arc::new(CredentialManagerVault),
             client_id,
             client_secret,
@@ -311,20 +318,7 @@ impl SyncEngine {
         sink: &TauriProgressSink,
         status: &AccountStatusEvents,
     ) -> InitialOutcome {
-        let outcome = {
-            let mut conn = self.db.lock().await;
-            match InitialSync::new(api, &mut conn, account_id, sink)
-                .run()
-                .await
-            {
-                Ok(_) => InitialOutcome::Done,
-                Err(error) if is_invalid_grant(&error) => InitialOutcome::InvalidGrant,
-                Err(error) => {
-                    tracing::warn!(error = %error, "initial sync failed");
-                    InitialOutcome::Failed
-                }
-            }
-        };
+        let outcome = self.run_initial_sync(api, account_id, sink).await;
         let status_value = match outcome {
             InitialOutcome::Done => AccountStatus::UpToDate,
             InitialOutcome::InvalidGrant => AccountStatus::ReauthRequired,
@@ -333,6 +327,48 @@ impl SyncEngine {
         self.set_status(account_id, status_value).await;
         status.transition(account_id, status_value);
         outcome
+    }
+
+    /// Runs the resumable initial sync on a dedicated connection: holding
+    /// the engine-wide [`Self::db`] lock across the multi-hour phase-C loop
+    /// would strand every body fetch and check-now behind it (#69). WAL plus
+    /// the busy timeout absorb the write contention with the other
+    /// connections; the resumable cursor keeps a failed run cheap to retry.
+    async fn run_initial_sync<A: GmailApi>(
+        &self,
+        api: &A,
+        account_id: &str,
+        sink: &dyn ProgressSink,
+    ) -> InitialOutcome {
+        let mut conn = match self.open_db_conn() {
+            Ok(conn) => conn,
+            Err(error) => {
+                tracing::error!(error = %error, "initial sync database connection failed");
+                return InitialOutcome::Failed;
+            }
+        };
+        match InitialSync::new(api, &mut conn, account_id, sink)
+            .run()
+            .await
+        {
+            Ok(_) => InitialOutcome::Done,
+            Err(error) if is_invalid_grant(&error) => InitialOutcome::InvalidGrant,
+            Err(error) => {
+                tracing::warn!(error = %error, "initial sync failed");
+                InitialOutcome::Failed
+            }
+        }
+    }
+
+    fn open_db_conn(&self) -> Result<Connection, rusqlite::Error> {
+        let conn = open_db(&self.db_path)?;
+        conn.busy_timeout(DB_BUSY_TIMEOUT)?;
+        Ok(conn)
+    }
+
+    fn account_row(&self, account_id: &str) -> Result<Option<Account>, runegale_store::StoreError> {
+        let conn = self.open_db_conn()?;
+        AccountRepo::get(&conn, account_id)
     }
 
     /// Budgeted newest-first prefetch of a view's thread bodies (ADR 0009
@@ -346,15 +382,12 @@ impl SyncEngine {
         provider_thread_ids: &[String],
         policy: &QuotaRetryPolicy,
     ) -> Result<PrefetchReport, LazyFetchError> {
-        let account = {
-            let conn = self.db.lock().await;
-            match AccountRepo::get(&conn, account_id) {
-                Ok(Some(account)) => account,
-                Ok(None) => return Err(LazyFetchError::AccountNotFound),
-                Err(error) => {
-                    tracing::warn!(error = %error, "account lookup for prefetch failed");
-                    return Err(LazyFetchError::Store);
-                }
+        let account = match self.account_row(account_id) {
+            Ok(Some(account)) => account,
+            Ok(None) => return Err(LazyFetchError::AccountNotFound),
+            Err(error) => {
+                tracing::warn!(error = %error, "account lookup for prefetch failed");
+                return Err(LazyFetchError::Store);
             }
         };
         if account.status == AccountStatus::ReauthRequired {
@@ -372,7 +405,7 @@ impl SyncEngine {
         api: &A,
         policy: &QuotaRetryPolicy,
     ) -> Result<PrefetchReport, LazyFetchError> {
-        let ordered = self.prefetch_order(account_id, provider_thread_ids).await?;
+        let ordered = self.prefetch_order(account_id, provider_thread_ids)?;
         let mut report = PrefetchReport {
             entries: Vec::new(),
             error: None,
@@ -385,7 +418,7 @@ impl SyncEngine {
             if budget == 0 {
                 break;
             }
-            match self.thread_bodies_cached(account_id, &id).await {
+            match self.thread_bodies_cached(account_id, &id) {
                 Ok(Some(_)) => {
                     already_cached += 1;
                     processed += 1;
@@ -444,7 +477,7 @@ impl SyncEngine {
     /// Defensive re-sort: the frontend already sends newest-first, but the
     /// store order wins on conflict. Ids with no indexed thread row are
     /// dropped (they cannot be displayed anyway).
-    async fn prefetch_order(
+    fn prefetch_order(
         &self,
         account_id: &str,
         provider_thread_ids: &[String],
@@ -455,7 +488,10 @@ impl SyncEngine {
                 unique.push(id);
             }
         }
-        let conn = self.db.lock().await;
+        let conn = self.open_db_conn().map_err(|error| {
+            tracing::warn!(error = %error, "prefetch order connection failed");
+            LazyFetchError::Store
+        })?;
         let mut ordered: Vec<(String, i64)> = Vec::new();
         for id in unique {
             let summary = ThreadRepo::get(&conn, account_id, id).map_err(|error| {
@@ -476,15 +512,12 @@ impl SyncEngine {
         account_id: &str,
         provider_thread_id: &str,
     ) -> Result<LazyFetchOutcome, LazyFetchError> {
-        let account = {
-            let conn = self.db.lock().await;
-            match AccountRepo::get(&conn, account_id) {
-                Ok(Some(account)) => account,
-                Ok(None) => return Err(LazyFetchError::AccountNotFound),
-                Err(error) => {
-                    tracing::warn!(error = %error, "account lookup for lazy fetch failed");
-                    return Err(LazyFetchError::Store);
-                }
+        let account = match self.account_row(account_id) {
+            Ok(Some(account)) => account,
+            Ok(None) => return Err(LazyFetchError::AccountNotFound),
+            Err(error) => {
+                tracing::warn!(error = %error, "account lookup for lazy fetch failed");
+                return Err(LazyFetchError::Store);
             }
         };
         if account.status == AccountStatus::ReauthRequired {
@@ -541,10 +574,7 @@ impl SyncEngine {
         api: &A,
         policy: &QuotaRetryPolicy,
     ) -> Result<LazyFetchOutcome, LazyFetchError> {
-        if let Some(outcome) = self
-            .thread_bodies_cached(account_id, provider_thread_id)
-            .await?
-        {
+        if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id)? {
             return Ok(outcome);
         }
         // The per-thread lock coalesces concurrent opens of the same thread;
@@ -552,10 +582,7 @@ impl SyncEngine {
         // background sync keeps working while a thread is loading.
         let lock = self.thread_fetch_lock(account_id, provider_thread_id);
         let _guard = lock.lock().await;
-        if let Some(outcome) = self
-            .thread_bodies_cached(account_id, provider_thread_id)
-            .await?
-        {
+        if let Some(outcome) = self.thread_bodies_cached(account_id, provider_thread_id)? {
             return Ok(outcome);
         }
         let thread: Thread = with_quota_retry(policy, || {
@@ -563,7 +590,10 @@ impl SyncEngine {
         })
         .await
         .map_err(|error| LazyFetchError::Sync(SyncError::Api(error)))?;
-        let conn = self.db.lock().await;
+        let conn = self.open_db_conn().map_err(|error| {
+            tracing::warn!(error = %error, "body store connection failed");
+            LazyFetchError::Store
+        })?;
         if let Some(outcome) = cached_thread_bodies(&conn, account_id, provider_thread_id)
             .map_err(LazyFetchError::Sync)?
             .map(|messages| LazyFetchOutcome::Cached { messages })
@@ -575,12 +605,15 @@ impl SyncEngine {
         Ok(LazyFetchOutcome::Fetched { messages })
     }
 
-    async fn thread_bodies_cached(
+    fn thread_bodies_cached(
         &self,
         account_id: &str,
         provider_thread_id: &str,
     ) -> Result<Option<LazyFetchOutcome>, LazyFetchError> {
-        let conn = self.db.lock().await;
+        let conn = self.open_db_conn().map_err(|error| {
+            tracing::warn!(error = %error, "cached body check connection failed");
+            LazyFetchError::Store
+        })?;
         Ok(cached_thread_bodies(&conn, account_id, provider_thread_id)
             .map_err(LazyFetchError::Sync)?
             .map(|messages| LazyFetchOutcome::Cached { messages }))
@@ -1277,6 +1310,163 @@ mod tests {
             vec!["thr-3", "thr-2"],
             "batch must abort on store error"
         );
+    }
+
+    #[tokio::test]
+    async fn body_fetch_progresses_while_a_long_initial_sync_holds_the_engine_db_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        {
+            let conn = engine.db.lock().await;
+            AccountRepo::upsert(
+                &conn,
+                &Account {
+                    id: "acct-1".to_owned(),
+                    provider: Provider::Gmail,
+                    email: "user@example.com".to_owned(),
+                    display_name: "User".to_owned(),
+                    status: AccountStatus::Connected,
+                },
+            )
+            .expect("seed account");
+            ThreadRepo::upsert(
+                &conn,
+                &ThreadRecord {
+                    id: "acct-1:thr-1".to_owned(),
+                    account_id: "acct-1".to_owned(),
+                    provider_thread_id: "thr-1".to_owned(),
+                    subject: "Subject".to_owned(),
+                    snippet: String::new(),
+                    latest_date_ms: 0,
+                    sync_order: 0,
+                },
+            )
+            .expect("seed thread");
+        }
+        // Stands in for the multi-hour initial sync pinning the engine-wide
+        // connection (#69): the on-open fetch must not queue behind it.
+        let held = engine.db.lock().await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.ensure_thread_bodies("acct-1", "thr-1", &SlowFakeApi::default()),
+        )
+        .await
+        .expect("on-open body fetch must not strand behind the engine db lock");
+        let outcome = outcome.expect("fetch succeeds while the lock is held");
+        assert!(matches!(outcome, LazyFetchOutcome::Fetched { .. }));
+        drop(held);
+    }
+
+    #[derive(Default)]
+    struct FakeInitialApi;
+
+    struct NoopSink;
+
+    impl ProgressSink for NoopSink {
+        fn on_progress(&self, _event: runegale_sync::ProgressEvent) {}
+    }
+
+    impl GmailApi for FakeInitialApi {
+        async fn profile(&self) -> Result<Profile, ApiError> {
+            Ok(Profile {
+                email_address: "user@example.com".to_owned(),
+                messages_total: 1,
+                threads_total: 1,
+                history_id: "hist-1".to_owned(),
+            })
+        }
+
+        async fn list_labels(&self) -> Result<Vec<Label>, ApiError> {
+            Ok(vec![])
+        }
+
+        async fn list_threads(
+            &self,
+            _query: &str,
+            _page_token: Option<&str>,
+            _page_size: u32,
+        ) -> Result<ThreadPage, ApiError> {
+            Ok(ThreadPage {
+                threads: vec![Thread {
+                    id: "thr-1".to_owned(),
+                    history_id: None,
+                    messages: vec![],
+                }],
+                next_page_token: None,
+                result_size_estimate: Some(1),
+            })
+        }
+
+        async fn get_thread(&self, id: &str, _format: MessageFormat) -> Result<Thread, ApiError> {
+            Ok(Thread {
+                id: (*id).to_owned(),
+                history_id: None,
+                messages: vec![Message {
+                    id: "msg-1".to_owned(),
+                    thread_id: (*id).to_owned(),
+                    snippet: Some("snippet".to_owned()),
+                    history_id: None,
+                    label_ids: vec![],
+                    internal_date: Some("1700000000000".to_owned()),
+                    payload: None,
+                }],
+            })
+        }
+
+        async fn list_messages(
+            &self,
+            _query: &str,
+            _page_token: Option<&str>,
+        ) -> Result<MessagePage, ApiError> {
+            unreachable!("message list is not used")
+        }
+
+        async fn get_message(
+            &self,
+            _id: &str,
+            _format: MessageFormat,
+        ) -> Result<Message, ApiError> {
+            unreachable!("message get is not used")
+        }
+
+        async fn list_history(
+            &self,
+            _start_history_id: &str,
+            _page_token: Option<&str>,
+        ) -> Result<HistoryPage, ApiError> {
+            unreachable!("history is not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_sync_does_not_take_the_engine_db_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        {
+            let conn = engine.db.lock().await;
+            AccountRepo::upsert(
+                &conn,
+                &Account {
+                    id: "acct-1".to_owned(),
+                    provider: Provider::Gmail,
+                    email: "user@example.com".to_owned(),
+                    display_name: "User".to_owned(),
+                    status: AccountStatus::Connected,
+                },
+            )
+            .expect("seed account");
+        }
+        let held = engine.db.lock().await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.run_initial_sync(&FakeInitialApi, "acct-1", &NoopSink),
+        )
+        .await
+        .expect("initial sync must run on its own connection, not the engine db lock");
+        assert!(matches!(outcome, InitialOutcome::Done));
+        drop(held);
     }
 
     #[test]
