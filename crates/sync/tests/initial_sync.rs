@@ -864,15 +864,17 @@ async fn phase_logs_record_elapsed_ms() {
     }
 }
 
-#[tokio::test]
-async fn phase_c_progress_logs_are_throttled() {
+/// Runs a full initial sync over `threads` synthetic threads and returns the
+/// phase-C progress log lines captured for that run.
+async fn phase_c_progress_lines(threads: u64) -> Vec<String> {
     let (log, guard) = capture_tracing();
 
     let mut db = setup();
-    // 500 phase-C commits dominate this test's runtime. Fastest journal + no
-    // fsync keeps it from holding a core long enough to skew the wall-clock gap
-    // assertions in phase_c_bursts_the_head_of_the_list_and_paces_the_rest when
-    // tests run concurrently. Durability is irrelevant for a log-only assertion.
+    // The phase-C commits dominate these runs' runtime. Fastest journal + no
+    // fsync keeps them from holding a core long enough to skew the wall-clock
+    // gap assertions in
+    // phase_c_bursts_the_head_of_the_list_and_paces_the_rest when tests run
+    // concurrently. Durability is irrelevant for log-only assertions.
     db.conn
         .pragma_update(None, "journal_mode", "MEMORY")
         .expect("test db journal_mode pragma");
@@ -880,10 +882,10 @@ async fn phase_c_progress_logs_are_throttled() {
         .pragma_update(None, "synchronous", "OFF")
         .expect("test db synchronous pragma");
     let sink = NullSink;
-    let ids: Vec<String> = (0..500).map(|index| format!("t{index}")).collect();
+    let ids: Vec<String> = (0..threads).map(|index| format!("t{index}")).collect();
     let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     let fake = FakeGmailApi::new()
-        .with_profile("history-42", 500)
+        .with_profile("history-42", threads)
         .with_thread_ids(&id_refs);
 
     let report = {
@@ -892,20 +894,35 @@ async fn phase_c_progress_logs_are_throttled() {
             .with_burst_pace(std::time::Duration::ZERO);
         sync.run().await.expect("sync should succeed")
     };
-    assert_eq!(report.threads_indexed, 500);
+    assert_eq!(report.threads_indexed, threads);
     drop(guard);
 
     let captured = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
-    let progress: Vec<&str> = captured
+    captured
         .lines()
         .filter(|line| line.contains("initial sync phase C progress"))
-        .collect();
-    assert_eq!(
-        progress.len(),
-        1,
-        "expected exactly one throttled progress line, got {progress:#?}\ncaptured: {captured}"
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn phase_c_progress_logs_are_throttled() {
+    // Below the 500-thread interval: a run that finishes before the first
+    // boundary must not log any progress line.
+    let below = phase_c_progress_lines(499).await;
+    assert!(
+        below.is_empty(),
+        "expected no progress line for a 499-thread run, got {below:#?}"
     );
-    let line = progress[0];
+
+    // At the interval: exactly one line, and the run is reported complete.
+    let at = phase_c_progress_lines(500).await;
+    assert_eq!(
+        at.len(),
+        1,
+        "expected exactly one throttled progress line, got {at:#?}"
+    );
+    let line = &at[0];
     for field in [
         "phase=\"thread_metadata\"",
         "threads_enriched=500",
@@ -916,6 +933,29 @@ async fn phase_c_progress_logs_are_throttled() {
             line.contains(field),
             "progress line must include {field}: {line}"
         );
+    }
+
+    // Past the interval: one line per multiple of the interval, with the
+    // remaining count decreasing at each boundary.
+    let beyond = phase_c_progress_lines(1000).await;
+    assert_eq!(
+        beyond.len(),
+        2,
+        "expected two throttled progress lines for a 1000-thread run, got {beyond:#?}"
+    );
+    for (line, enriched, remaining) in [(&beyond[0], 500, 500), (&beyond[1], 1000, 0)] {
+        let expected = [
+            "phase=\"thread_metadata\"".to_string(),
+            format!("threads_enriched={enriched}"),
+            format!("threads_remaining={remaining}"),
+            "elapsed_ms=".to_string(),
+        ];
+        for field in &expected {
+            assert!(
+                line.contains(field.as_str()),
+                "progress line must include {field}: {line}"
+            );
+        }
     }
 }
 

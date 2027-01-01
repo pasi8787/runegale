@@ -23,12 +23,23 @@ If the log file cannot be created (for example, the data directory is not
 writable), the app logs a warning to stderr and continues with console-only
 logging instead of failing to start.
 
+Log lines reach the file through a non-blocking worker, so they are buffered
+briefly instead of written inline. The worker is shut down and flushed when the
+process exits cleanly or fails during startup, so buffered lines make it to the
+file. A crash or forced termination can still lose whatever was buffered at
+that moment.
+
 ## Log levels
 
 The default level is `info`. Override it with the `RUST_LOG` environment
 variable, for example `RUST_LOG=debug` or `RUST_LOG=runegale=trace`. Note that
 the HTTP client logs request/response metadata at debug level, so verbose
 levels produce significantly more output.
+
+An invalid `RUST_LOG` value fails silently: the override is discarded and
+logging falls back to the default `info` level, as if the variable were unset.
+A typo such as `RUST_LOG=runegale=debgu` therefore looks like the override was
+ignored.
 
 Secret material (OAuth tokens, client secrets, authorization headers, query
 parameters such as `code=`) is redacted to `[REDACTED]` before anything reaches

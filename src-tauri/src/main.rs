@@ -26,7 +26,7 @@ fn main() {
     let data_dir =
         app_data_dir(context.config()).expect("app data directory could not be resolved");
     let log_guard = init_tracing(&data_dir);
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             let state = AppState::new(&data_dir)
@@ -46,13 +46,12 @@ fn main() {
             commands::thread_prefetch,
             commands::threads_list
         ])
-        .run(context)
-        .expect("error while running tauri application");
-    // run() returns only after the event loop ends, i.e. on a clean exit;
-    // dropping the guard here signals the log worker to shut down and waits
-    // for it to flush, so buffered file lines survive a normal exit. (Crash
-    // exits lose whatever is still buffered, which is acceptable.)
+        .run(context);
+    // Drop the guard before propagating an error: the worker flush on shutdown
+    // must also cover error exits, which are exactly when the file log matters
+    // most for diagnosis. (Crash exits lose whatever is still buffered.)
     drop(log_guard);
+    result.expect("error while running tauri application");
 }
 
 /// Mirrors `app.path().app_data_dir()` for configs without an
@@ -64,11 +63,17 @@ fn app_data_dir(config: &tauri::utils::config::Config) -> Option<PathBuf> {
 }
 
 fn init_tracing(data_dir: &Path) -> WorkerGuard {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(LOG_DEFAULT_FILTER));
+    let filter = log_filter_from_env();
     let (subscriber, guard) = tracing_stack(data_dir, filter);
     subscriber.init();
     guard
+}
+
+/// `RUST_LOG` overrides the default level; an invalid value silently falls
+/// back to the default instead of failing startup.
+fn log_filter_from_env() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(LOG_DEFAULT_FILTER))
 }
 
 fn tracing_stack(
@@ -114,6 +119,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     fn temp_log_dir(test: &str) -> PathBuf {
         let dir =
@@ -171,6 +177,102 @@ mod tests {
         drop(guard);
         assert!(log_files(&dir).is_empty(), "no log file should be created");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RUST_LOG is process-wide state; serialize the scenarios that read it.
+    static RUST_LOG_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn capture_under_rust_log(rust_log: Option<&str>, test: &str, emit: impl Fn()) -> String {
+        match rust_log {
+            Some(value) => std::env::set_var("RUST_LOG", value),
+            None => std::env::remove_var("RUST_LOG"),
+        }
+        let dir = temp_log_dir(test);
+        let (subscriber, guard) = tracing_stack(&dir, log_filter_from_env());
+        let default = tracing::subscriber::set_default(subscriber);
+        emit();
+        drop(default);
+        // Dropping the guard signals the worker to shut down and flush.
+        drop(guard);
+        let files = log_files(&dir);
+        assert_eq!(files.len(), 1, "exactly one daily log file should exist");
+        let content = fs::read_to_string(&files[0]).expect("log file should be readable");
+        let _ = fs::remove_dir_all(&dir);
+        content
+    }
+
+    #[test]
+    fn rust_log_overrides_the_default_level_filter() {
+        let _serial = RUST_LOG_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let original = std::env::var("RUST_LOG").ok();
+
+        // RUST_LOG unset: the default info filter keeps info and drops debug.
+        let captured = capture_under_rust_log(None, "rust-log-default", || {
+            tracing::info!("rust-log default info event");
+            tracing::debug!("rust-log default debug event");
+        });
+        assert!(captured.contains("rust-log default info event"));
+        assert!(!captured.contains("rust-log default debug event"));
+
+        // RUST_LOG=debug overrides the default: both levels reach the file.
+        let captured = capture_under_rust_log(Some("debug"), "rust-log-debug", || {
+            tracing::info!("rust-log debug info event");
+            tracing::debug!("rust-log debug debug event");
+        });
+        assert!(captured.contains("rust-log debug info event"));
+        assert!(captured.contains("rust-log debug debug event"));
+
+        // An invalid RUST_LOG falls back to the default instead of failing.
+        let captured = capture_under_rust_log(Some("runegale=debgu"), "rust-log-invalid", || {
+            tracing::info!("rust-log invalid info event");
+            tracing::debug!("rust-log invalid debug event");
+        });
+        assert!(captured.contains("rust-log invalid info event"));
+        assert!(!captured.contains("rust-log invalid debug event"));
+
+        match original {
+            Some(value) => std::env::set_var("RUST_LOG", value),
+            None => std::env::remove_var("RUST_LOG"),
+        }
+    }
+
+    #[test]
+    fn app_data_dir_mirrors_the_documented_resolution() {
+        let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let conf = fs::read_to_string(&conf_path).expect("tauri.conf.json should be readable");
+
+        // app_data_dir() mirrors dirs::data_dir().join(identifier); an
+        // appDirectoriesOverride in the config would silently break that parity.
+        let value: serde_json::Value =
+            serde_json::from_str(&conf).expect("tauri.conf.json should be valid json");
+        assert!(
+            !contains_json_key(&value, "appDirectoriesOverride"),
+            "tauri.conf.json must not set appDirectoriesOverride: app_data_dir() resolves to dirs::data_dir().join(identifier) and would diverge from app.path().app_data_dir()"
+        );
+
+        let config: tauri::utils::config::Config =
+            serde_json::from_str(&conf).expect("tauri.conf.json should parse as a tauri config");
+        let resolved = app_data_dir(&config).expect("data directory should resolve");
+        assert_eq!(
+            resolved,
+            dirs::data_dir()
+                .expect("dirs::data_dir should resolve")
+                .join(&config.identifier)
+        );
+    }
+
+    fn contains_json_key(value: &serde_json::Value, key: &str) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map
+                .iter()
+                .any(|(name, child)| name == key || contains_json_key(child, key)),
+            serde_json::Value::Array(items) => {
+                items.iter().any(|child| contains_json_key(child, key))
+            }
+            _ => false,
+        }
     }
 
     #[test]
