@@ -50,20 +50,27 @@ export function createThreadPrefetch(
     pendingIds = [];
     if (ids.length === 0) return;
     inFlight = true;
+    const release = () => {
+      inFlight = false;
+      if (pendingIds.length > 0) schedule();
+    };
     // Quota backpressure and other errors are deliberately swallowed: the
     // next scroll re-triggers the batch, so a failed one must not alarm.
-    prefetch(accountId, ids)
-      .then((result: ThreadPrefetchDto) => {
-        const arrived = result.entries
-          .filter((entry) => entry.outcome === "fetched")
-          .map((entry) => entry.provider_thread_id);
-        if (arrived.length > 0) deps.onNewBodies?.(arrived);
-      })
-      .catch(() => {})
-      .finally(() => {
-        inFlight = false;
-        if (pendingIds.length > 0) schedule();
-      });
+    try {
+      prefetch(accountId, ids)
+        .then((result: ThreadPrefetchDto) => {
+          const arrived = result.entries
+            .filter((entry) => entry.outcome === "fetched")
+            .map((entry) => entry.provider_thread_id);
+          if (arrived.length > 0) deps.onNewBodies?.(arrived);
+        })
+        .catch(() => {})
+        .finally(release);
+    } catch {
+      // A dep that throws synchronously never attaches the promise chain,
+      // so the guard must reset here too or inFlight wedges forever.
+      release();
+    }
   };
 
   return {

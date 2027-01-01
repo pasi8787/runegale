@@ -712,6 +712,7 @@ pub enum SyncCheckError {
     ReauthRequired,
     Sync(SyncError),
     Store(runegale_store::StoreError),
+    Internal,
 }
 
 impl SyncCheckError {
@@ -720,6 +721,7 @@ impl SyncCheckError {
             Self::AccountNotFound => "account_not_found",
             Self::ReauthRequired => "reauth_required",
             Self::Sync(_) | Self::Store(_) => "sync",
+            Self::Internal => "internal",
         }
     }
 }
@@ -729,7 +731,7 @@ impl std::fmt::Display for SyncCheckError {
         match self {
             Self::AccountNotFound => f.write_str("account not found"),
             Self::ReauthRequired => f.write_str("account requires reconnection"),
-            Self::Sync(_) => f.write_str("sync check failed"),
+            Self::Sync(_) | Self::Internal => f.write_str("sync check failed"),
             Self::Store(_) => f.write_str("local account storage failed"),
         }
     }
@@ -740,7 +742,7 @@ impl std::error::Error for SyncCheckError {
         match self {
             Self::Sync(error) => Some(error),
             Self::Store(error) => Some(error),
-            Self::AccountNotFound | Self::ReauthRequired => None,
+            Self::AccountNotFound | Self::ReauthRequired | Self::Internal => None,
         }
     }
 }

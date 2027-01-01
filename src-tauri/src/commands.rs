@@ -314,27 +314,50 @@ fn sync_runtime() -> tokio::runtime::Runtime {
 }
 
 fn lazy_fetch_join_error(error: tokio::task::JoinError) -> LazyFetchError {
-    // The task can only fail by panicking inside block_on; Store is the
-    // closest existing variant.
+    // The task can fail by panicking or being cancelled inside block_on;
+    // Store is the closest existing variant.
     tracing::error!(error = %error, "thread body fetch task failed");
     LazyFetchError::Store
 }
 
+fn sync_check_join_error(error: tokio::task::JoinError) -> SyncCheckError {
+    // The task can fail by panicking or being cancelled inside block_on;
+    // Internal is the only variant that does not blame a store or sync error.
+    tracing::error!(error = %error, "sync check task failed");
+    SyncCheckError::Internal
+}
+
+// Async off the UI thread on purpose: a sync command body would run inline
+// on the app's main thread on Windows, freezing the window while check-now
+// network I/O blocks out quota backoff sleeps (issue #102).
 #[tauri::command]
-pub fn account_check_now(
+pub async fn account_check_now(
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<CheckNowDto, SyncCheckError> {
-    let outcome = sync_runtime().block_on(state.engine().check_now(&account_id))?;
+    let engine = state.engine().clone();
+    let outcome = tokio::task::spawn_blocking({
+        let account_id = account_id.clone();
+        move || sync_runtime().block_on(engine.check_now(&account_id))
+    })
+    .await
+    .map_err(sync_check_join_error)??;
     Ok(CheckNowDto {
         account_id,
         outcome: outcome_str(&outcome),
     })
 }
 
+// Async off the UI thread on purpose, same as account_check_now (issue #102).
 #[tauri::command]
-pub fn check_now_global(state: State<'_, AppState>) -> Result<Vec<CheckNowDto>, SyncCheckError> {
-    let entries = sync_runtime().block_on(state.engine().check_now_all())?;
+pub async fn check_now_global(
+    state: State<'_, AppState>,
+) -> Result<Vec<CheckNowDto>, SyncCheckError> {
+    let engine = state.engine().clone();
+    let entries =
+        tokio::task::spawn_blocking(move || sync_runtime().block_on(engine.check_now_all()))
+            .await
+            .map_err(sync_check_join_error)??;
     Ok(entries
         .iter()
         .map(|entry| CheckNowDto::from_entry(&entry.account_id, &entry.outcome))
