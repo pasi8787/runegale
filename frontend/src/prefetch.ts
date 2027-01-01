@@ -35,10 +35,21 @@ export function createThreadPrefetch(
   const debounceMs = deps.debounceMs ?? PREFETCH_DEBOUNCE_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pendingIds: string[] = [];
+  let inFlight = false;
+
+  const schedule = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(flush, debounceMs);
+  };
 
   const flush = () => {
+    // The backend command is async and can overlap; a second flush mid-flight
+    // would stack network prefetches, so the pending batch waits instead.
+    if (inFlight) return;
     const ids = pendingIds;
     pendingIds = [];
+    if (ids.length === 0) return;
+    inFlight = true;
     // Quota backpressure and other errors are deliberately swallowed: the
     // next scroll re-triggers the batch, so a failed one must not alarm.
     prefetch(accountId, ids)
@@ -48,7 +59,11 @@ export function createThreadPrefetch(
           .map((entry) => entry.provider_thread_id);
         if (arrived.length > 0) deps.onNewBodies?.(arrived);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+        if (pendingIds.length > 0) schedule();
+      });
   };
 
   return {
@@ -56,8 +71,7 @@ export function createThreadPrefetch(
       const ids = selectPrefetchIds(visibleIds, orderedIds);
       if (ids.length === 0) return;
       pendingIds = ids;
-      if (timer !== undefined) clearTimeout(timer);
-      timer = setTimeout(flush, debounceMs);
+      schedule();
     },
     cancel() {
       if (timer !== undefined) {

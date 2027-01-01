@@ -303,13 +303,21 @@ impl Serialize for SyncCheckError {
 }
 
 fn sync_runtime() -> tokio::runtime::Runtime {
-    // SyncPoller is not Send (it holds `&mut dyn Rng`), so the check-now
-    // commands run synchronously on tauri's worker pool and drive the
-    // futures on a local runtime.
+    // SyncPoller is not Send (it holds `&mut dyn Rng`) and quota retry holds
+    // a `&mut rand::rng()` (thread-local, Rc-backed), so the body-fetch and
+    // check-now commands drive their futures on a local runtime from a
+    // blocking-pool thread instead of tauri's async worker.
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("sync runtime could not be built")
+}
+
+fn lazy_fetch_join_error(error: tokio::task::JoinError) -> LazyFetchError {
+    // The task can only fail by panicking inside block_on; Store is the
+    // closest existing variant.
+    tracing::error!(error = %error, "thread body fetch task failed");
+    LazyFetchError::Store
 }
 
 #[tauri::command]
@@ -355,16 +363,23 @@ pub struct ThreadBodiesDto {
 }
 
 #[tauri::command]
-pub fn thread_fetch_bodies(
+pub async fn thread_fetch_bodies(
     state: State<'_, AppState>,
     account_id: String,
     provider_thread_id: String,
 ) -> Result<ThreadBodiesDto, LazyFetchError> {
-    let outcome = sync_runtime().block_on(
-        state
-            .engine()
-            .fetch_thread_bodies(&account_id, &provider_thread_id),
-    )?;
+    let engine = state.engine().clone();
+    let outcome = tokio::task::spawn_blocking({
+        let account_id = account_id.clone();
+        let provider_thread_id = provider_thread_id.clone();
+        move || {
+            sync_runtime().block_on(
+                engine.fetch_thread_bodies(&account_id, &provider_thread_id),
+            )
+        }
+    })
+    .await
+    .map_err(lazy_fetch_join_error)??;
     let (outcome_str, messages) = match outcome {
         LazyFetchOutcome::Cached { messages } => ("cached", messages),
         LazyFetchOutcome::Fetched { messages } => ("fetched", messages),
@@ -400,17 +415,25 @@ pub struct PrefetchAbortDto {
     message: String,
 }
 
+// Async off the UI thread on purpose: a sync command body would run inline
+// on the app's main thread on Windows, freezing the window while quota
+// backoff sleeps out seconds to minutes (issue #102).
 #[tauri::command]
-pub fn thread_prefetch(
+pub async fn thread_prefetch(
     state: State<'_, AppState>,
     account_id: String,
     provider_thread_ids: Vec<String>,
 ) -> Result<ThreadPrefetchDto, LazyFetchError> {
-    let report = sync_runtime().block_on(state.engine().prefetch_thread_bodies(
-        &account_id,
-        &provider_thread_ids,
-        &QuotaRetryPolicy::default(),
-    ))?;
+    let engine = state.engine().clone();
+    let report = tokio::task::spawn_blocking(move || {
+        sync_runtime().block_on(engine.prefetch_thread_bodies(
+            &account_id,
+            &provider_thread_ids,
+            &QuotaRetryPolicy::default(),
+        ))
+    })
+    .await
+    .map_err(lazy_fetch_join_error)??;
     let entries = report
         .entries
         .into_iter()

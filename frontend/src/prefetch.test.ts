@@ -119,6 +119,36 @@ describe("createThreadPrefetch", () => {
     expect(prefetch).toHaveBeenCalledTimes(2);
   });
 
+  it("holds_the_pending_batch_while_a_prefetch_is_in_flight", async () => {
+    let resolveFirst: (dto: ThreadPrefetchDto) => void = () => {};
+    prefetch.mockReturnValue(
+      new Promise<ThreadPrefetchDto>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    );
+    const scheduler = createThreadPrefetch("acc-1", {
+      prefetch,
+      debounceMs: 0,
+    });
+    scheduler.onVisibleIdsChange(["thr-4"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    scheduler.onVisibleIdsChange(["thr-3"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    resolveFirst(prefetchDto([]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(2);
+    expect(prefetch).toHaveBeenLastCalledWith("acc-1", [
+      "thr-3",
+      "thr-2",
+      "thr-1",
+      "thr-0",
+    ]);
+  });
+
   it("cancel_drops_the_pending_batch", async () => {
     const scheduler = createThreadPrefetch("acc-1", {
       prefetch,
