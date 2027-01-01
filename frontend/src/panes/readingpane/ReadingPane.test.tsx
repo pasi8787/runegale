@@ -230,6 +230,82 @@ describe("ReadingPane", () => {
     expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
   });
 
+  it("body_fetch_failure_keeps_cached_messages_and_shows_retryable_banner", async () => {
+    const mixedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending", status: "pending", body_html: null }),
+    ];
+    const parsedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending" }),
+    ];
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(mixedMessages) // open: one cached, one pending
+      .mockResolvedValueOnce(mixedMessages) // retry re-read
+      .mockResolvedValue(parsedMessages); // after the retry fetch succeeds
+    vi.mocked(fetchThreadBodies).mockRejectedValueOnce({
+      code: "quota",
+      message: "quota backpressure exhausted",
+    });
+    render(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+    const banner = await screen.findByTestId("reading-pane-body-error");
+    expect(banner.textContent).toContain("quota");
+    // The cached body survived the rejection, and the failure did not
+    // escalate to the full error pane.
+    expect(screen.getByTestId("message-frame")).toBeTruthy();
+    expect(screen.queryByTestId("reading-pane-error")).toBeNull();
+
+    vi.mocked(fetchThreadBodies).mockResolvedValue({
+      account_id: "acc-1",
+      provider_thread_id: "prov-thr-1",
+      outcome: "fetched",
+      messages: 2,
+    });
+    fireEvent.click(screen.getByTestId("reading-pane-body-error-retry"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("message-pending")).toBeNull(),
+    );
+    // Wait for the final state (two rendered bodies), not the absence of
+    // the pending note: a transient loading render also has none.
+    await waitFor(() =>
+      expect(screen.getAllByTestId("message-frame")).toHaveLength(2),
+    );
+    expect(screen.queryByTestId("reading-pane-body-error")).toBeNull();
+    expect(screen.queryByTestId("message-pending")).toBeNull();
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
+  });
+
+  it("body_fetch_failure_without_cached_bodies_shows_full_error_pane_with_retry", async () => {
+    const pendingOnly = [
+      makeMessage({ id: "msg-pending", status: "pending", body_html: null }),
+    ];
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(pendingOnly)
+      .mockResolvedValueOnce(pendingOnly)
+      .mockResolvedValue([makeMessage({ id: "msg-pending" })]);
+    vi.mocked(fetchThreadBodies).mockRejectedValueOnce({
+      code: "quota",
+      message: "quota backpressure exhausted",
+    });
+    render(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+    // Nothing cached: the full error pane stays the right surface, and the
+    // banner (whose retry is the only recovery while content is on screen)
+    // is not used.
+    const error = await screen.findByTestId("reading-pane-error");
+    expect(error.textContent).toContain("quota");
+    expect(screen.queryByTestId("reading-pane-body-error")).toBeNull();
+
+    vi.mocked(fetchThreadBodies).mockResolvedValue({
+      account_id: "acc-1",
+      provider_thread_id: "prov-thr-1",
+      outcome: "fetched",
+      messages: 1,
+    });
+    fireEvent.click(screen.getByTestId("reading-pane-retry"));
+    await screen.findByTestId("message-frame");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
+  });
+
   it("bodies_revision_change_refreshes_the_open_pane", async () => {
     vi.mocked(getThread)
       .mockResolvedValueOnce([
@@ -259,7 +335,9 @@ describe("ReadingPane", () => {
     const pendingMessage = [
       makeMessage({ id: "msg-1", status: "pending", body_html: null }),
     ];
-    let resolveFetch: ((value: ThreadBodiesDto) => void) | null = null;
+    // The executor runs synchronously, so this is always assigned before
+    // the late completion fires.
+    let resolveFetch!: (value: ThreadBodiesDto) => void;
     vi.mocked(fetchThreadBodies).mockReturnValue(
       new Promise<ThreadBodiesDto>((resolve) => {
         resolveFetch = resolve;
@@ -282,7 +360,7 @@ describe("ReadingPane", () => {
       <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={1} />,
     );
     await waitFor(() => expect(getThread).toHaveBeenCalledTimes(2));
-    resolveFetch?.({
+    resolveFetch({
       account_id: "acc-1",
       provider_thread_id: "prov-thr-1",
       outcome: "fetched",
@@ -367,6 +445,78 @@ describe("ReadingPane", () => {
     expect(getThread).toHaveBeenCalledTimes(5);
   });
 
+  it("stale_body_fetch_success_after_reselect_does_not_clobber_newer_state", async () => {
+    const pendingMessage = [
+      makeMessage({ id: "msg-1", status: "pending", body_html: null }),
+    ];
+    const parsedMessage = [makeMessage({ id: "msg-1" })];
+    const deferredFetches: Array<{
+      resolve: (value: ThreadBodiesDto) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    vi.mocked(fetchThreadBodies).mockImplementation(
+      () =>
+        new Promise<ThreadBodiesDto>((resolve, reject) => {
+          deferredFetches.push({ resolve, reject });
+        }),
+    );
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(pendingMessage) // open acc-1/prov-thr-1
+      .mockResolvedValueOnce(parsedMessage) // switch to B: cached, no fetch
+      .mockResolvedValueOnce(pendingMessage) // re-enter acc-1/prov-thr-1
+      .mockResolvedValue(parsedMessage); // refresh after the reloadToken bump
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-pending");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1); // Fetch1 in flight
+
+    // Detour through a cached thread (starts no fetch), then re-enter:
+    // Fetch2 supersedes Fetch1 on the attempt sequence, not the key.
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-b" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-frame");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("message-pending");
+    await waitFor(() => expect(fetchThreadBodies).toHaveBeenCalledTimes(2));
+    expect(getThread).toHaveBeenCalledTimes(3);
+
+    // Fetch1 — superseded by Fetch2 on re-entry — completes late with
+    // success. A reloadToken bump from it would be a harmless re-read of
+    // the current selection, but the attempt gate drops it outright.
+    await act(async () => {
+      deferredFetches[0].resolve({
+        account_id: "acc-1",
+        provider_thread_id: "prov-thr-1",
+        outcome: "fetched",
+        messages: 1,
+      });
+    });
+    // No bump, no premature refresh, and the re-entered selection's
+    // pending render (awaiting Fetch2) is untouched.
+    expect(getThread).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId("message-pending")).toBeTruthy();
+    expect(screen.queryByTestId("message-frame")).toBeNull();
+    expect(screen.queryByTestId("reading-pane-error")).toBeNull();
+
+    await act(async () => {
+      deferredFetches[1].resolve({
+        account_id: "acc-1",
+        provider_thread_id: "prov-thr-1",
+        outcome: "fetched",
+        messages: 1,
+      });
+    });
+    await screen.findByTestId("message-frame");
+    expect(screen.queryByTestId("reading-pane-error")).toBeNull();
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
+    expect(getThread).toHaveBeenCalledTimes(4);
+  });
+
   it("account_switch_with_same_thread_id_refetches_bodies", async () => {
     const pendingMessage = [
       makeMessage({ id: "msg-1", status: "pending", body_html: null }),
@@ -385,6 +535,43 @@ describe("ReadingPane", () => {
     await waitFor(() => expect(fetchThreadBodies).toHaveBeenCalledTimes(2));
     expect(fetchThreadBodies).toHaveBeenLastCalledWith("acc-2", "prov-thr-1");
     expect(getThread).toHaveBeenCalledWith("acc-2", "prov-thr-1");
+  });
+
+  it("unmount_mid_fetch_discards_late_completion_without_warnings", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // The executor runs synchronously, so this is always assigned before
+      // the late completion fires.
+      let resolveFetch!: (value: ThreadBodiesDto) => void;
+      vi.mocked(fetchThreadBodies).mockReturnValue(
+        new Promise<ThreadBodiesDto>((resolve) => {
+          resolveFetch = resolve;
+        }),
+      );
+      vi.mocked(getThread).mockResolvedValue([
+        makeMessage({ id: "msg-1", status: "pending", body_html: null }),
+      ]);
+      const { unmount } = render(
+        <ReadingPane accountId="acc-1" threadId="prov-thr-1" />,
+      );
+      await screen.findByTestId("message-pending");
+      expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+
+      unmount();
+      // React 19 silently discards state updates on unmounted components:
+      // the late completion must neither crash nor log act/state warnings.
+      await act(async () => {
+        resolveFetch({
+          account_id: "acc-1",
+          provider_thread_id: "prov-thr-1",
+          outcome: "fetched",
+          messages: 1,
+        });
+      });
+      expect(consoleError).not.toHaveBeenCalled();
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("fetch_error_surfaces_with_a_retry_that_refetches", async () => {

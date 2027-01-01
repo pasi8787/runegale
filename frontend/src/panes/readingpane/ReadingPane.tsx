@@ -36,6 +36,17 @@ const frameStyle: CSSProperties = {
   border: "none",
 };
 
+const bodyErrorStyle: CSSProperties = {
+  border: "1px solid rgba(214, 69, 65, 0.55)",
+  borderRadius: 6,
+  padding: 8,
+  marginBottom: 12,
+};
+
+const bodyErrorTextStyle: CSSProperties = {
+  margin: "0 0 8px",
+};
+
 // The frame's only content escape hatch is a data: URL; default-src 'none'
 // keeps every other scheme unreachable by construction (ADR-0004).
 export function frameDocument(body: string): string {
@@ -94,6 +105,9 @@ export function ReadingPane({
 }: ReadingPaneProps) {
   const [messages, setMessages] = useState<ThreadMessageDto[] | null>(null);
   const [error, setError] = useState<AccountError | null>(null);
+  // Body-fetch failure while cached bodies are still on screen: surfaced as
+  // a retryable banner over the messages instead of replacing them.
+  const [bodyFetchError, setBodyFetchError] = useState<AccountError | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [rawVisible, setRawVisible] = useState<Record<string, boolean>>({});
   // One on-open fetch attempt per (account, thread) selection: a failed
@@ -107,11 +121,17 @@ export function ReadingPane({
   // same selection restarts the fetch, and the re-entered key passes the
   // key gate while the older in-flight fetch is still pending.
   const bodyFetchAttemptRef = useRef(0);
+  // Mirrors `messages` so an async body-fetch completion picks between the
+  // banner and the full error pane from what is rendered right now: a
+  // revision-bump re-read can supersede the list the fetch started with.
+  const renderedMessagesRef = useRef<ThreadMessageDto[] | null>(null);
 
   useEffect(() => {
     if (threadId === null) {
       setMessages(null);
+      renderedMessagesRef.current = null;
       setError(null);
+      setBodyFetchError(null);
       bodyFetchAttemptedRef.current = false;
       selectionKeyRef.current = null;
       return;
@@ -120,18 +140,27 @@ export function ReadingPane({
     if (selectionKeyRef.current !== selectionKey) {
       selectionKeyRef.current = selectionKey;
       bodyFetchAttemptedRef.current = false;
+      setBodyFetchError(null);
     }
     let cancelled = false;
     setRawVisible({});
     setMessages(null);
+    renderedMessagesRef.current = null;
     getThread(accountId, threadId)
       .then((list) => {
         if (cancelled) return;
         setMessages(list);
+        renderedMessagesRef.current = list;
         setError(null);
         const needsBodies = list.some(
           (message) => message.status === "pending",
         );
+        if (!needsBodies) {
+          // The banner's retry is the only recovery path while bodies are
+          // still missing (the on-open guard blocks a re-fetch), so clear
+          // it only once the bodies have actually arrived.
+          setBodyFetchError(null);
+        }
         if (needsBodies && !bodyFetchAttemptedRef.current) {
           bodyFetchAttemptedRef.current = true;
           const attempt = ++bodyFetchAttemptRef.current;
@@ -140,9 +169,11 @@ export function ReadingPane({
               // Gated on the selection key, not the run's `cancelled` flag:
               // a bodiesRevision bump (any prefetch delivery) re-runs this
               // effect and would otherwise swallow this completion, leaving
-              // the pane on "not fetched yet" until re-selection. The attempt
-              // check drops completions superseded by a newer fetch of the
-              // same key (A→B→A), which the key alone cannot see.
+              // the pane on "not fetched yet" until re-selection.
+              // Both gates are required: the key check is the only one that
+              // drops a completion on a cached detour (that detour starts no
+              // fetch, so the attempt cannot change), and the attempt check
+              // is the only one on an A→B→A re-entry (the key matches again).
               if (selectionKeyRef.current !== selectionKey) return;
               if (bodyFetchAttemptRef.current !== attempt) return;
               setReloadToken((token) => token + 1);
@@ -150,10 +181,21 @@ export function ReadingPane({
             .catch((err: unknown) => {
               // Same gates as the success path, but terminal there: a stale
               // rejection would clobber a newer render with no reloadToken
-              // bump to recover, stranding the pane on the error.
+              // bump to recover, stranding the pane on the error. Both are
+              // required for the same reasons as above: key-only misses an
+              // A→B→A re-entry, attempt-only misfires on a cached detour.
               if (selectionKeyRef.current !== selectionKey) return;
               if (bodyFetchAttemptRef.current !== attempt) return;
+              const rendered = renderedMessagesRef.current;
+              if (
+                rendered !== null &&
+                rendered.some((message) => message.status !== "pending")
+              ) {
+                setBodyFetchError(asAccountError(err));
+                return;
+              }
               setMessages(null);
+              renderedMessagesRef.current = null;
               setError(asAccountError(err));
             });
         }
@@ -161,6 +203,7 @@ export function ReadingPane({
       .catch((err: unknown) => {
         if (cancelled) return;
         setMessages(null);
+        renderedMessagesRef.current = null;
         setError(asAccountError(err));
       });
     return () => {
@@ -170,6 +213,7 @@ export function ReadingPane({
 
   const retry = useCallback(() => {
     bodyFetchAttemptedRef.current = false;
+    setBodyFetchError(null);
     setReloadToken((token) => token + 1);
   }, []);
 
@@ -198,6 +242,25 @@ export function ReadingPane({
 
   return (
     <div style={paneStyle}>
+      {bodyFetchError !== null && (
+        <div
+          data-testid="reading-pane-body-error"
+          role="alert"
+          style={bodyErrorStyle}
+        >
+          <p style={bodyErrorTextStyle}>
+            {t("common.reading_pane_error")} {bodyFetchError.code}:{" "}
+            {bodyFetchError.message}
+          </p>
+          <button
+            type="button"
+            data-testid="reading-pane-body-error-retry"
+            onClick={retry}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
       {messages.map((message) => (
         <MessageCard
           key={message.id}
