@@ -5,9 +5,6 @@ import type { ThreadListItem } from "../../ipc/client";
 import { EmptyLocation } from "./EmptyLocation";
 
 const ROW_HEIGHT_PX = 88;
-// Four fixed lines at this height must fit within ROW_HEIGHT_PX so the
-// virtualizer's uniform-height assumption holds.
-const ROW_LINE_HEIGHT_PX = 20;
 const OVERSCAN_ROWS = 5;
 
 const scrollerStyle: CSSProperties = {
@@ -33,7 +30,9 @@ const clippedTextStyle: CSSProperties = {
   overflow: "hidden",
   whiteSpace: "nowrap",
   textOverflow: "ellipsis",
-  lineHeight: ROW_LINE_HEIGHT_PX,
+  // Four fixed lines at 20px must fit within ROW_HEIGHT_PX so the
+  // virtualizer's uniform-height assumption holds.
+  lineHeight: "20px",
 };
 
 const metaLineStyle: CSSProperties = {
@@ -45,7 +44,7 @@ const metaLineStyle: CSSProperties = {
 const badgeStyle: CSSProperties = {
   flexShrink: 0,
   whiteSpace: "nowrap",
-  lineHeight: ROW_LINE_HEIGHT_PX,
+  lineHeight: "20px",
 };
 
 export function formatThreadTime(latestDateMs: number): string {

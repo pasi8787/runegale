@@ -124,6 +124,7 @@ describe("ThreadList", () => {
       expect(span.style.whiteSpace).toBe("nowrap");
       expect(span.style.overflow).toBe("hidden");
       expect(span.style.textOverflow).toBe("ellipsis");
+      expect(span.style.lineHeight).toBe("20px");
     }
   });
 
