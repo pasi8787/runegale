@@ -306,6 +306,93 @@ describe("ReadingPane", () => {
     expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
   });
 
+  it("banner_retry_failure_again_re_banners_after_the_retry_rejects", async () => {
+    const mixedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending", status: "pending", body_html: null }),
+    ];
+    vi.mocked(getThread).mockResolvedValue(mixedMessages);
+    vi.mocked(fetchThreadBodies).mockRejectedValue({
+      code: "quota",
+      message: "quota backpressure exhausted",
+    });
+    render(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+    await screen.findByTestId("reading-pane-body-error");
+
+    // The retry clears the banner and re-reads; a second rejection must
+    // surface the banner again instead of stranding on the pending note.
+    fireEvent.click(screen.getByTestId("reading-pane-body-error-retry"));
+    await waitFor(() => expect(fetchThreadBodies).toHaveBeenCalledTimes(2));
+    await screen.findByTestId("reading-pane-body-error");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(2);
+  });
+
+  it("banner_clears_on_deselection_and_not_return_on_reselection", async () => {
+    const mixedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending", status: "pending", body_html: null }),
+    ];
+    const parsedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending" }),
+    ];
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(mixedMessages) // open: one cached, one pending
+      .mockResolvedValue(parsedMessages); // re-selection: bodies arrived
+    vi.mocked(fetchThreadBodies).mockRejectedValueOnce({
+      code: "quota",
+      message: "quota backpressure exhausted",
+    });
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" />,
+    );
+    await screen.findByTestId("reading-pane-body-error");
+
+    // Deselecting tears the pane down; no banner may survive it.
+    rerender(<ReadingPane accountId="acc-1" threadId={null} />);
+    expect(screen.queryByTestId("reading-pane-body-error")).toBeNull();
+    expect(screen.queryByTestId("message")).toBeNull();
+
+    // Re-selecting the same thread starts clean: bodies render, the old
+    // banner is not resurrected.
+    rerender(<ReadingPane accountId="acc-1" threadId="prov-thr-1" />);
+    await screen.findAllByTestId("message-frame");
+    expect(screen.queryByTestId("reading-pane-body-error")).toBeNull();
+  });
+
+  it("banner_clears_on_selection_key_change_account_switch", async () => {
+    const mixedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending", status: "pending", body_html: null }),
+    ];
+    const parsedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending" }),
+    ];
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(mixedMessages) // acc-1 open: one cached, one pending
+      .mockResolvedValue(parsedMessages); // acc-2: cached, no fetch
+    vi.mocked(fetchThreadBodies).mockRejectedValueOnce({
+      code: "quota",
+      message: "quota backpressure exhausted",
+    });
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" />,
+    );
+    await screen.findByTestId("reading-pane-body-error");
+
+    // Switching accounts changes the composite selection key: the banner
+    // belongs to the old selection and must not carry over.
+    rerender(<ReadingPane accountId="acc-2" threadId="prov-thr-1" />);
+    await waitFor(() => expect(getThread).toHaveBeenCalledWith("acc-2", "prov-thr-1"));
+    // Two rendered frames = the new cached render; the old one had one.
+    await waitFor(() =>
+      expect(screen.getAllByTestId("message-frame")).toHaveLength(2),
+    );
+    expect(screen.queryByTestId("reading-pane-body-error")).toBeNull();
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+  });
+
   it("bodies_revision_change_refreshes_the_open_pane", async () => {
     vi.mocked(getThread)
       .mockResolvedValueOnce([
@@ -367,6 +454,41 @@ describe("ReadingPane", () => {
       messages: 1,
     });
     await screen.findByTestId("message-frame");
+    expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
+  });
+
+  it("bodies_revision_reread_clears_the_banner_once_bodies_render", async () => {
+    const mixedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending", status: "pending", body_html: null }),
+    ];
+    const parsedMessages = [
+      makeMessage({ id: "msg-cached" }),
+      makeMessage({ id: "msg-pending" }),
+    ];
+    vi.mocked(getThread)
+      .mockResolvedValueOnce(mixedMessages) // open: fetch fails, banner up
+      .mockResolvedValue(parsedMessages); // revision re-read: bodies arrived
+    vi.mocked(fetchThreadBodies).mockRejectedValueOnce({
+      code: "quota",
+      message: "quota backpressure exhausted",
+    });
+    const { rerender } = render(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={0} />,
+    );
+    await screen.findByTestId("reading-pane-body-error");
+
+    // A prefetch delivery bumps the revision while the banner is up: the
+    // re-read renders the arrived bodies, which clears the banner. The
+    // on-open fetch guard holds, so no new fetch fires for this re-read.
+    rerender(
+      <ReadingPane accountId="acc-1" threadId="prov-thr-1" bodiesRevision={1} />,
+    );
+    await waitFor(() =>
+      expect(screen.getAllByTestId("message-frame")).toHaveLength(2),
+    );
+    expect(screen.queryByTestId("reading-pane-body-error")).toBeNull();
+    expect(screen.queryByTestId("message-pending")).toBeNull();
     expect(fetchThreadBodies).toHaveBeenCalledTimes(1);
   });
 

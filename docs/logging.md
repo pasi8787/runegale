@@ -24,9 +24,10 @@ writable), the app logs a warning to stderr and continues with console-only
 logging instead of failing to start.
 
 Log lines reach the file through a non-blocking worker, so they are buffered
-briefly instead of written inline. The worker is shut down and flushed when the
-process exits cleanly or fails during startup, so buffered lines make it to the
-file. A crash or forced termination can still lose whatever was buffered at
+briefly instead of written inline. The worker is shut down and flushed on a
+clean exit or an error exit — `run()` can also return `Err` once the event loop
+is running, not only during startup, and the flush behavior is identical — so
+buffered lines make it to the file. A crash or forced termination can still lose whatever was buffered at
 that moment.
 
 ## Log levels

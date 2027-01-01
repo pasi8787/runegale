@@ -182,6 +182,19 @@ mod tests {
     // RUST_LOG is process-wide state; serialize the scenarios that read it.
     static RUST_LOG_SERIAL: Mutex<()> = Mutex::new(());
 
+    // A scenario assert can fail mid-test; unwinding drops this guard, so the
+    // original RUST_LOG value is restored even then.
+    struct RustLogRestore(Option<String>);
+
+    impl Drop for RustLogRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("RUST_LOG", value),
+                None => std::env::remove_var("RUST_LOG"),
+            }
+        }
+    }
+
     fn capture_under_rust_log(rust_log: Option<&str>, test: &str, emit: impl Fn()) -> String {
         match rust_log {
             Some(value) => std::env::set_var("RUST_LOG", value),
@@ -206,7 +219,7 @@ mod tests {
         let _serial = RUST_LOG_SERIAL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let original = std::env::var("RUST_LOG").ok();
+        let _restore = RustLogRestore(std::env::var("RUST_LOG").ok());
 
         // RUST_LOG unset: the default info filter keeps info and drops debug.
         let captured = capture_under_rust_log(None, "rust-log-default", || {
@@ -231,11 +244,6 @@ mod tests {
         });
         assert!(captured.contains("rust-log invalid info event"));
         assert!(!captured.contains("rust-log invalid debug event"));
-
-        match original {
-            Some(value) => std::env::set_var("RUST_LOG", value),
-            None => std::env::remove_var("RUST_LOG"),
-        }
     }
 
     #[test]
