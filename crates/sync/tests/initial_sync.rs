@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -1987,6 +1987,8 @@ async fn phase_c_writes_concurrent_with_body_store_writes_without_sqlite_busy() 
     let stop = Arc::new(AtomicBool::new(false));
     let writer_stop = Arc::clone(&stop);
     let writer_path = path.clone();
+    let writer_passes = Arc::new(AtomicUsize::new(0));
+    let passes = Arc::clone(&writer_passes);
     let writer = std::thread::spawn(move || {
         let writer_conn = open_db(&writer_path).expect("body writer open_db");
         while !writer_stop.load(Ordering::Relaxed) {
@@ -2000,6 +2002,7 @@ async fn phase_c_writes_concurrent_with_body_store_writes_without_sqlite_busy() 
                 store_thread_bodies(&writer_conn, ACCOUNT_ID, &id, &thread)
                     .expect("body store write must not hit SQLITE_BUSY");
             }
+            passes.fetch_add(1, Ordering::Relaxed);
             // Yield the write lock between passes: a hot loop would starve
             // phase C's transactions and stretch the test to tens of seconds.
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -2017,6 +2020,10 @@ async fn phase_c_writes_concurrent_with_body_store_writes_without_sqlite_busy() 
     stop.store(true, Ordering::Relaxed);
     writer.join().expect("body writer thread");
 
+    assert!(
+        writer_passes.load(Ordering::Relaxed) > 0,
+        "body writer must complete at least one pass so the contention is real"
+    );
     assert_eq!(report.threads_indexed, THREADS as u64);
     for index in 0..THREADS {
         let id = thread_id(index);

@@ -13,9 +13,8 @@ use runegale_gmail::tokens::{system_time_ms, TokenError, TokenStore};
 use runegale_gmail::vault::CredentialManagerVault;
 use runegale_store::{open_db, AccountRepo, ThreadRepo};
 use runegale_sync::{
-    cached_thread_bodies, check_now_all, store_thread_bodies, AccountStatusEvents, CheckNowEntry,
-    InitialSync, LazyFetchOutcome, PollOutcome, ProgressSink, SyncError, SyncPoller,
-    TauriProgressSink,
+    cached_thread_bodies, store_thread_bodies, AccountStatusEvents, CheckNowEntry, InitialSync,
+    LazyFetchOutcome, PollOutcome, ProgressSink, SyncError, SyncPoller, TauriProgressSink,
 };
 use rusqlite::Connection;
 use tauri::AppHandle;
@@ -668,17 +667,15 @@ impl SyncEngine {
             .iter()
             .map(|account| self.client_for(account))
             .collect();
-        let targets: Vec<(&str, &GmailClient)> = accounts
-            .iter()
-            .zip(&clients)
-            .map(|(account, client)| (account.id.as_str(), client))
-            .collect();
-        let mut conn = self.open_db_conn().map_err(|error| {
-            tracing::warn!(error = %error, "check now all database connection failed");
-            SyncCheckError::Sync(SyncError::Sql(error))
-        })?;
         let now_ms = system_time_ms() as i64;
-        Ok(check_now_all(&mut conn, &targets, now_ms).await)
+        let mut entries = Vec::with_capacity(accounts.len());
+        for (account, client) in accounts.iter().zip(&clients) {
+            entries.push(CheckNowEntry {
+                account_id: account.id.clone(),
+                outcome: self.run_poll(&account.id, client, now_ms, true).await,
+            });
+        }
+        Ok(entries)
     }
 
     async fn account(&self, account_id: &str) -> Result<Account, SyncCheckError> {
