@@ -6,6 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 import {
   addGmailAccount,
   asAccountError,
+  fetchThreadBodies,
   listAccounts,
   prefetchThreadBodies,
   reconnectAccount,
@@ -44,6 +45,20 @@ describe("ipc client", () => {
     expect(invokeMock).toHaveBeenCalledWith("thread_prefetch", {
       accountId: "acc-1",
       providerThreadIds: ["thr-2", "thr-1"],
+    });
+  });
+
+  it("fetchThreadBodies_invokes_thread_fetch_bodies_with_camel_case_args", async () => {
+    invokeMock.mockResolvedValue({
+      account_id: "acc-1",
+      provider_thread_id: "thr-1",
+      outcome: "fetched",
+      messages: 1,
+    });
+    await fetchThreadBodies("acc-1", "thr-1");
+    expect(invokeMock).toHaveBeenCalledWith("thread_fetch_bodies", {
+      accountId: "acc-1",
+      providerThreadId: "thr-1",
     });
   });
 

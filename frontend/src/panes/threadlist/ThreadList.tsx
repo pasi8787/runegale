@@ -13,13 +13,38 @@ const scrollerStyle: CSSProperties = {
 };
 
 const rowStyle: CSSProperties = {
-  display: "block",
+  display: "flex",
+  flexDirection: "column",
+  justifyContent: "center",
   width: "100%",
   boxSizing: "border-box",
   textAlign: "left",
   border: "none",
   background: "none",
   font: "inherit",
+  overflow: "hidden",
+};
+
+const clippedTextStyle: CSSProperties = {
+  display: "block",
+  overflow: "hidden",
+  whiteSpace: "nowrap",
+  textOverflow: "ellipsis",
+  // Four fixed lines at 20px must fit within ROW_HEIGHT_PX so the
+  // virtualizer's uniform-height assumption holds.
+  lineHeight: "20px",
+};
+
+const metaLineStyle: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: "6px",
+};
+
+const badgeStyle: CSSProperties = {
+  flexShrink: 0,
+  whiteSpace: "nowrap",
+  lineHeight: "20px",
 };
 
 export function formatThreadTime(latestDateMs: number): string {
@@ -103,7 +128,7 @@ export function ThreadList({
               style={rowHeightStyle}
               onClick={() => onSelectThread(item.provider_thread_id)}
             >
-              <span>
+              <span style={clippedTextStyle}>
                 {t("common.thread_row_sender", {
                   senders:
                     item.senders.length > 0
@@ -111,20 +136,24 @@ export function ThreadList({
                       : t("common.thread_row_sender_placeholder"),
                 })}
               </span>
-              <span>
+              <span style={clippedTextStyle}>
                 {t("common.thread_row_subject", { subject: item.subject })}
               </span>
-              <span>
+              <span style={clippedTextStyle}>
                 {t("common.thread_row_snippet", { snippet: item.snippet })}
               </span>
-              <span>
-                {t("common.thread_row_time", {
-                  time: formatThreadTime(item.latest_date_ms),
-                })}
+              <span style={metaLineStyle}>
+                <span style={clippedTextStyle}>
+                  {t("common.thread_row_time", {
+                    time: formatThreadTime(item.latest_date_ms),
+                  })}
+                </span>
+                {item.unread_count >= 1 && (
+                  <span data-testid="unread-badge" style={badgeStyle}>
+                    {t("common.unread")}
+                  </span>
+                )}
               </span>
-              {item.unread_count >= 1 && (
-                <span data-testid="unread-badge">{t("common.unread")}</span>
-              )}
             </button>
           );
         })}

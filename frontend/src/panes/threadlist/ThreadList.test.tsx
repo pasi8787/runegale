@@ -104,6 +104,30 @@ describe("ThreadList", () => {
     );
   });
 
+  it("row_content_is_clipped_to_a_single_line_within_the_fixed_row_height", async () => {
+    const items = [
+      makeItem({
+        id: "thr-long",
+        subject: "long-".repeat(100),
+        snippet: "snippet-".repeat(100),
+      }),
+    ];
+    render(<Harness items={items} />);
+    const row = await screen.findByTestId("thread-row");
+    expect(row.style.height).toBe("88px");
+    expect(row.style.overflow).toBe("hidden");
+    const clippedSpans = Array.from(row.querySelectorAll("span")).filter(
+      (span) => span.style.textOverflow === "ellipsis",
+    );
+    expect(clippedSpans).toHaveLength(4);
+    for (const span of clippedSpans) {
+      expect(span.style.whiteSpace).toBe("nowrap");
+      expect(span.style.overflow).toBe("hidden");
+      expect(span.style.textOverflow).toBe("ellipsis");
+      expect(span.style.lineHeight).toBe("20px");
+    }
+  });
+
   it("row_without_senders_renders_the_em_dash_placeholder", async () => {
     render(<Harness items={[makeItem({ id: "thr-anon", senders: [] })]} />);
     const row = await screen.findByTestId("thread-row");

@@ -98,6 +98,10 @@ const C0_PACE: Duration = Duration::from_millis(250);
 // ~2,000 units of headroom (~33% of the budget) remain on the burst
 // minute; quota-aware retry is the hard limiter.
 const C1_PACE: Duration = Duration::from_secs(1);
+// Phase C can enrich thousands of threads at roughly one thread per second,
+// so a progress line every 500 threads keeps long syncs observable without
+// flooding the log.
+const PHASE_C_PROGRESS_EVERY: u64 = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressEvent {
@@ -183,6 +187,7 @@ struct DecodedPart {
     file_name: Option<String>,
 }
 
+#[derive(Debug)]
 struct MalformedMessage;
 
 pub(crate) enum MessageStoreOutcome {
@@ -648,6 +653,16 @@ async fn run_phase_c<A: GmailApi>(
             fetched,
             total_estimate,
         });
+        if fetched.is_multiple_of(PHASE_C_PROGRESS_EVERY) {
+            tracing::info!(
+                account_id,
+                phase = "thread_metadata",
+                elapsed_ms = start.elapsed().as_millis(),
+                threads_enriched = fetched,
+                threads_remaining = total_estimate.saturating_sub(fetched),
+                "initial sync phase C progress"
+            );
+        }
     }
     let tx = conn.transaction()?;
     let progress = ProgressState {
@@ -957,6 +972,15 @@ impl MimeBuilder {
                     .unwrap_or("");
                 let bytes = decode_base64_body(data).ok_or(MalformedMessage)?;
                 let (decoded, transfer_encoding) = decode_inline_body(&bytes, part)?;
+                // #69: keep the Content-Id header so `cid:` references in the
+                // HTML body can be resolved against the stored parts later.
+                // The value lands verbatim in the rebuilt MIME header block,
+                // so folds must be stripped or a crafted value could inject
+                // extra header lines.
+                if let Some(content_id) = find_header(&part.headers, "Content-Id") {
+                    let content_id = content_id.replace(['\r', '\n'], "");
+                    out.push_str(&format!("Content-Id: {content_id}\n"));
+                }
                 out.push_str(&format!(
                     "Content-Transfer-Encoding: {transfer_encoding}\n\n"
                 ));
@@ -1053,11 +1077,84 @@ fn find_header(headers: &[MessageHeader], name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runegale_gmail::api::MessageBodyData;
 
     #[test]
     fn pace_constants_match_adr_0011() {
         assert_eq!(C0_BURST_SIZE, 55);
         assert_eq!(C0_PACE, Duration::from_millis(250));
         assert_eq!(C1_PACE, Duration::from_secs(1));
+    }
+
+    fn inline_cid_root(content_id: &str) -> MessagePart {
+        MessagePart {
+            part_id: None,
+            mime_type: Some("multipart/mixed".to_string()),
+            filename: None,
+            headers: Vec::new(),
+            body: None,
+            parts: vec![
+                MessagePart {
+                    part_id: None,
+                    mime_type: Some("text/html".to_string()),
+                    filename: None,
+                    headers: Vec::new(),
+                    body: Some(MessageBodyData {
+                        attachment_id: None,
+                        size: None,
+                        data: Some(STANDARD.encode("<img src=\"cid:logo\">")),
+                    }),
+                    parts: Vec::new(),
+                },
+                MessagePart {
+                    part_id: None,
+                    mime_type: Some("image/png".to_string()),
+                    filename: None,
+                    headers: vec![MessageHeader {
+                        name: "Content-Id".to_string(),
+                        value: content_id.to_string(),
+                    }],
+                    body: Some(MessageBodyData {
+                        attachment_id: None,
+                        size: None,
+                        data: Some(STANDARD.encode([0x89u8, 0x50, 0x4e, 0x47])),
+                    }),
+                    parts: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn inline_parts_keep_their_content_id_header() {
+        let root = inline_cid_root("<logo@example.com>");
+        let (mime, parts) = build_mime_and_parts(&[], &root).expect("build mime");
+        assert!(
+            mime.contains("Content-Id: <logo@example.com>"),
+            "the stored MIME must keep the cid so #69 can resolve it: {mime}"
+        );
+        assert_eq!(parts.len(), 2);
+        assert!(!parts[1].is_attachment);
+    }
+
+    #[test]
+    fn content_id_folds_cannot_inject_headers() {
+        // Gmail hands header values back verbatim; a crafted Content-Id
+        // carrying a fold must stay inside its own header line of the
+        // rebuilt MIME instead of adding lines.
+        let root = inline_cid_root("<logo@example.com>\r\nX-Injected: evil");
+        let (mime, _) = build_mime_and_parts(&[], &root).expect("build mime");
+        assert!(
+            mime.contains("Content-Id: <logo@example.com>X-Injected: evil\n"),
+            "folds are stripped so the value stays on one line: {mime}"
+        );
+        assert!(
+            !mime.contains("\r"),
+            "no carriage returns in stored MIME: {mime}"
+        );
+        assert!(
+            !mime.contains("\nX-Injected"),
+            "no injected header line: {mime}"
+        );
     }
 }

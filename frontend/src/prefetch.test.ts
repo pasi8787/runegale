@@ -119,6 +119,128 @@ describe("createThreadPrefetch", () => {
     expect(prefetch).toHaveBeenCalledTimes(2);
   });
 
+  it("holds_the_pending_batch_while_a_prefetch_is_in_flight", async () => {
+    let resolveFirst: (dto: ThreadPrefetchDto) => void = () => {};
+    prefetch.mockReturnValue(
+      new Promise<ThreadPrefetchDto>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    );
+    const scheduler = createThreadPrefetch("acc-1", {
+      prefetch,
+      debounceMs: 0,
+    });
+    scheduler.onVisibleIdsChange(["thr-4"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    scheduler.onVisibleIdsChange(["thr-3"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    resolveFirst(prefetchDto([]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(2);
+    expect(prefetch).toHaveBeenLastCalledWith("acc-1", [
+      "thr-3",
+      "thr-2",
+      "thr-1",
+      "thr-0",
+    ]);
+  });
+
+  it("rejecting_the_in_flight_prefetch_releases_the_guard_and_flushes_the_pending_batch", async () => {
+    let rejectFirst: (reason: Error) => void = () => {};
+    const first = new Promise<ThreadPrefetchDto>((_, reject) => {
+      rejectFirst = reject;
+    });
+    prefetch.mockReturnValueOnce(first).mockResolvedValueOnce(
+      prefetchDto([{ provider_thread_id: "thr-3", outcome: "fetched" }]),
+    );
+    const onNewBodies = vi.fn();
+    const scheduler = createThreadPrefetch("acc-1", {
+      prefetch,
+      debounceMs: 0,
+      onNewBodies,
+    });
+    scheduler.onVisibleIdsChange(["thr-4"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    scheduler.onVisibleIdsChange(["thr-3"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    rejectFirst(new Error("quota"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(2);
+    expect(prefetch).toHaveBeenLastCalledWith("acc-1", [
+      "thr-3",
+      "thr-2",
+      "thr-1",
+      "thr-0",
+    ]);
+    expect(onNewBodies).toHaveBeenCalledWith(["thr-3"]);
+  });
+
+  it("cancel_during_flight_does_not_resurrect_the_dropped_batch", async () => {
+    let resolveFirst: (dto: ThreadPrefetchDto) => void = () => {};
+    prefetch.mockReturnValueOnce(
+      new Promise<ThreadPrefetchDto>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    );
+    const scheduler = createThreadPrefetch("acc-1", {
+      prefetch,
+      debounceMs: 0,
+    });
+    scheduler.onVisibleIdsChange(["thr-4"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    scheduler.onVisibleIdsChange(["thr-3"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    scheduler.cancel();
+    resolveFirst(prefetchDto([]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    // The guard released with the in-flight call, so later scrolls still flow.
+    scheduler.onVisibleIdsChange(["thr-2"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(2);
+    expect(prefetch).toHaveBeenLastCalledWith("acc-1", [
+      "thr-2",
+      "thr-1",
+      "thr-0",
+    ]);
+  });
+
+  it("a_synchronously_thrown_prefetch_dep_does_not_wedge_the_in_flight_guard", async () => {
+    prefetch.mockImplementationOnce(() => {
+      throw new Error("ipc bridge blew up");
+    });
+    const scheduler = createThreadPrefetch("acc-1", {
+      prefetch,
+      debounceMs: 0,
+    });
+    scheduler.onVisibleIdsChange(["thr-4"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(1);
+
+    scheduler.onVisibleIdsChange(["thr-3"], newestFirst);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefetch).toHaveBeenCalledTimes(2);
+    expect(prefetch).toHaveBeenLastCalledWith("acc-1", [
+      "thr-3",
+      "thr-2",
+      "thr-1",
+      "thr-0",
+    ]);
+  });
+
   it("cancel_drops_the_pending_batch", async () => {
     const scheduler = createThreadPrefetch("acc-1", {
       prefetch,

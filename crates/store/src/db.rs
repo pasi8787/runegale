@@ -1,6 +1,12 @@
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{params, Connection};
+
+// Every open_db connection must absorb write contention with the other
+// connections (commands, background sync, lazy body fetches) instead of
+// failing with SQLITE_BUSY at the default 0 ms timeout.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../migrations/0001_init.sql")),
@@ -27,6 +33,10 @@ pub fn migrations() -> &'static [(&'static str, &'static str)] {
 
 pub fn open_db(path: &Path) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
+    // Set before any write-capable pragma or migration statement: opening a
+    // fresh database concurrently with another opener must wait out the
+    // writer rather than error with SQLITE_BUSY mid-migration.
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     apply_migrations(&mut conn)?;

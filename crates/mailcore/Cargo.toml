@@ -2,3 +2,10 @@
 name = "runegale-mailcore"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+ammonia = "4.2.6"
+base64 = "0.23"
+chardetng = "1.0"
+encoding_rs = "0.8.44"
+mail-parser = "~1.0.6"

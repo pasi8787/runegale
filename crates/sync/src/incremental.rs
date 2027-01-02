@@ -167,11 +167,21 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
             }
         }
         let Some(start_history_id) = state.history_id.clone() else {
+            tracing::info!(
+                account_id = self.account_id,
+                reason = "missing-history-cursor",
+                "incremental poll skipped; initial sync required"
+            );
             return Ok(PollOutcome::NeedsInitialSync);
         };
         // A phase-C abort leaves history_id persisted; without the completion
         // flag the poller would commit empty batches and report UpToDate (#78).
         if !initial_sync_completed(state.initial_cursor_json.as_deref()) {
+            tracing::info!(
+                account_id = self.account_id,
+                reason = "initial-sync-incomplete",
+                "incremental poll skipped; initial sync required"
+            );
             return Ok(PollOutcome::NeedsInitialSync);
         }
 
@@ -213,6 +223,11 @@ impl<'a, A: GmailApi> IncrementalSync<'a, A> {
         );
 
         if records.is_empty() {
+            tracing::info!(
+                account_id = self.account_id,
+                history_id = %new_history_id,
+                "incremental poll found no new changes"
+            );
             Ok(PollOutcome::UpToDate)
         } else {
             Ok(PollOutcome::Applied {

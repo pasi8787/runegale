@@ -8,5 +8,21 @@
   "thread_row_snippet": "{snippet}",
   "thread_row_time": "{time}",
   "retry": "Retry",
-  "unread": "Unread"
+  "unread": "Unread",
+  "message_from": "From: {senders}",
+  "message_from_placeholder": "—",
+  "message_to": "To: {recipients}",
+  "message_to_placeholder": "—",
+  "message_subject": "Subject: {subject}",
+  "message_attachments": "Attachments",
+  "attachment_unnamed": "Unnamed attachment",
+  "attachment_size_b": "{size} B",
+  "attachment_size_kb": "{size} KB",
+  "attachment_size_mb": "{size} MB",
+  "message_parse_failed": "This message cannot be fully displayed.",
+  "message_show_raw": "View raw message",
+  "message_hide_raw": "Hide raw message",
+  "message_pending": "Message body not fetched yet.",
+  "message_no_body": "No displayable body for this message.",
+  "reading_pane_error": "Thread could not be loaded."
 }

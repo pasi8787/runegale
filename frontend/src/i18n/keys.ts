@@ -7,7 +7,23 @@ export type I18nKey =
   | "account_status.syncing"
   | "account_status.up_to_date"
   | "common.add_gmail_account"
+  | "common.attachment_size_b"
+  | "common.attachment_size_kb"
+  | "common.attachment_size_mb"
+  | "common.attachment_unnamed"
   | "common.connecting"
+  | "common.message_attachments"
+  | "common.message_from"
+  | "common.message_from_placeholder"
+  | "common.message_hide_raw"
+  | "common.message_no_body"
+  | "common.message_parse_failed"
+  | "common.message_pending"
+  | "common.message_show_raw"
+  | "common.message_subject"
+  | "common.message_to"
+  | "common.message_to_placeholder"
+  | "common.reading_pane_error"
   | "common.retry"
   | "common.sidebar"
   | "common.thread_row_sender"
@@ -41,7 +57,23 @@ export const I18N_KEYS: readonly I18nKey[] = [
   "account_status.syncing",
   "account_status.up_to_date",
   "common.add_gmail_account",
+  "common.attachment_size_b",
+  "common.attachment_size_kb",
+  "common.attachment_size_mb",
+  "common.attachment_unnamed",
   "common.connecting",
+  "common.message_attachments",
+  "common.message_from",
+  "common.message_from_placeholder",
+  "common.message_hide_raw",
+  "common.message_no_body",
+  "common.message_parse_failed",
+  "common.message_pending",
+  "common.message_show_raw",
+  "common.message_subject",
+  "common.message_to",
+  "common.message_to_placeholder",
+  "common.reading_pane_error",
   "common.retry",
   "common.sidebar",
   "common.thread_row_sender",

@@ -5,7 +5,9 @@
 //! persisted cursor rather than restarting.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection};
@@ -17,12 +19,63 @@ use runegale_gmail::api::{
 };
 use runegale_store::{open_db, AccountRepo, SyncStateRepo, ThreadRecord, ThreadRepo};
 use runegale_sync::{
-    IncrementalSync, InitialCursor, InitialPhase, InitialSync, PollOutcome, ProgressEvent,
-    ProgressSink, SyncError, SyncPoller,
+    cached_thread_bodies, store_thread_bodies, IncrementalSync, InitialCursor, InitialPhase,
+    InitialSync, PollOutcome, ProgressEvent, ProgressSink, SyncError, SyncPoller,
 };
+use tracing_subscriber::fmt::MakeWriter;
 
 const ACCOUNT_ID: &str = "acct-1";
 const NOW: i64 = 1_700_000_000_000;
+
+// ---------------------------------------------------------------------------
+// Log capture
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct SharedLog(std::sync::Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct LogFactory(SharedLog);
+
+impl<'a> MakeWriter<'a> for LogFactory {
+    type Writer = SharedLog;
+
+    fn make_writer(&'a self) -> SharedLog {
+        self.0.clone()
+    }
+}
+
+// tracing-core resolves a callsite's interest through the dispatcher current
+// on the thread that first registers the callsite. With only a thread-local
+// default, a concurrent test on another thread resolves to `Dispatch::none()`
+// and its `Interest::never()` sticks to the shared callsite, dropping this
+// thread's events. A global default keeps those lookups resolving to a real
+// subscriber. Assertions read the thread-local buffer, which only receives
+// events dispatched on this test's thread.
+fn capture_tracing() -> (SharedLog, tracing::subscriber::DefaultGuard) {
+    let log = SharedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(LogFactory(log.clone()))
+        .finish();
+    let global_sub = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(LogFactory(SharedLog::default()))
+        .finish();
+    let _ = tracing::subscriber::set_global_default(global_sub);
+    let guard = tracing::subscriber::set_default(subscriber);
+    (log, guard)
+}
 
 // ---------------------------------------------------------------------------
 // Test doubles
@@ -780,54 +833,7 @@ async fn replaying_a_completed_batch_is_idempotent() {
 
 #[tokio::test]
 async fn phase_logs_record_elapsed_ms() {
-    use std::io::Write;
-
-    use tracing::subscriber::set_default;
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct SharedLog(std::sync::Arc<Mutex<Vec<u8>>>);
-
-    impl Write for SharedLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    struct LogFactory(SharedLog);
-
-    impl<'a> MakeWriter<'a> for LogFactory {
-        type Writer = SharedLog;
-
-        fn make_writer(&'a self) -> SharedLog {
-            self.0.clone()
-        }
-    }
-
-    let log = SharedLog::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(LogFactory(log.clone()))
-        .finish();
-    // tracing-core resolves a callsite's interest through the dispatcher current
-    // on the thread that first registers the callsite. With only a thread-local
-    // default, a concurrent test on another thread resolves to `Dispatch::none()`
-    // and its `Interest::never()` sticks to the shared callsite, dropping this
-    // thread's events. A global default keeps those lookups resolving to a real
-    // subscriber. Assertions read the thread-local buffer, which only receives
-    // events dispatched on this test's thread.
-    let global_log = SharedLog::default();
-    let global_sub = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(LogFactory(global_log.clone()))
-        .finish();
-    let _ = tracing::subscriber::set_global_default(global_sub);
-    let _guard = set_default(subscriber);
+    let (log, guard) = capture_tracing();
 
     let mut db = setup();
     let sink = NullSink;
@@ -840,7 +846,7 @@ async fn phase_logs_record_elapsed_ms() {
     }
     .await;
     assert_eq!(report.threads_indexed, 1);
-    drop(_guard);
+    drop(guard);
 
     let captured = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
     for marker in [
@@ -856,6 +862,101 @@ async fn phase_logs_record_elapsed_ms() {
             line.contains("elapsed_ms="),
             "log line for '{marker}' must include elapsed_ms: {line}"
         );
+    }
+}
+
+/// Runs a full initial sync over `threads` synthetic threads and returns the
+/// phase-C progress log lines captured for that run.
+async fn phase_c_progress_lines(threads: u64) -> Vec<String> {
+    let (log, guard) = capture_tracing();
+
+    let mut db = setup();
+    // The phase-C commits dominate these runs' runtime. Fastest journal + no
+    // fsync keeps them from holding a core long enough to skew the wall-clock
+    // gap assertions in
+    // phase_c_bursts_the_head_of_the_list_and_paces_the_rest when tests run
+    // concurrently. Durability is irrelevant for log-only assertions.
+    db.conn
+        .pragma_update(None, "journal_mode", "MEMORY")
+        .expect("test db journal_mode pragma");
+    db.conn
+        .pragma_update(None, "synchronous", "OFF")
+        .expect("test db synchronous pragma");
+    let sink = NullSink;
+    let ids: Vec<String> = (0..threads).map(|index| format!("t{index}")).collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let fake = FakeGmailApi::new()
+        .with_profile("history-42", threads)
+        .with_thread_ids(&id_refs);
+
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut db.conn, ACCOUNT_ID, &sink)
+            .with_background_pace(std::time::Duration::ZERO)
+            .with_burst_pace(std::time::Duration::ZERO);
+        sync.run().await.expect("sync should succeed")
+    };
+    assert_eq!(report.threads_indexed, threads);
+    drop(guard);
+
+    let captured = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
+    captured
+        .lines()
+        .filter(|line| line.contains("initial sync phase C progress"))
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn phase_c_progress_logs_are_throttled() {
+    // Below the 500-thread interval: a run that finishes before the first
+    // boundary must not log any progress line.
+    let below = phase_c_progress_lines(499).await;
+    assert!(
+        below.is_empty(),
+        "expected no progress line for a 499-thread run, got {below:#?}"
+    );
+
+    // At the interval: exactly one line, and the run is reported complete.
+    let at = phase_c_progress_lines(500).await;
+    assert_eq!(
+        at.len(),
+        1,
+        "expected exactly one throttled progress line, got {at:#?}"
+    );
+    let line = &at[0];
+    for field in [
+        "phase=\"thread_metadata\"",
+        "threads_enriched=500",
+        "threads_remaining=0",
+        "elapsed_ms=",
+    ] {
+        assert!(
+            line.contains(field),
+            "progress line must include {field}: {line}"
+        );
+    }
+
+    // Past the interval: one line per multiple of the interval, with the
+    // remaining count decreasing at each boundary.
+    let beyond = phase_c_progress_lines(1000).await;
+    assert_eq!(
+        beyond.len(),
+        2,
+        "expected two throttled progress lines for a 1000-thread run, got {beyond:#?}"
+    );
+    for (line, enriched, remaining) in [(&beyond[0], 500, 500), (&beyond[1], 1000, 0)] {
+        let expected = [
+            "phase=\"thread_metadata\"".to_string(),
+            format!("threads_enriched={enriched}"),
+            format!("threads_remaining={remaining}"),
+            "elapsed_ms=".to_string(),
+        ];
+        for field in &expected {
+            assert!(
+                line.contains(field.as_str()),
+                "progress line must include {field}: {line}"
+            );
+        }
     }
 }
 
@@ -1827,4 +1928,118 @@ async fn malformed_initial_cursor_blocks_incremental_polling() {
         "an unparseable initial cursor must count as an incomplete initial sync"
     );
     assert_eq!(fake.history_call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase_c_writes_concurrent_with_body_store_writes_without_sqlite_busy() {
+    // Production contention (#69 follow-up): phase C commits one metadata
+    // transaction per thread on the sync connection while on-open body
+    // fetches store message bodies on their own short-lived connection.
+    // Both writers must complete through WAL + the busy_timeout set inside
+    // open_db instead of failing with SQLITE_BUSY.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("sync.sqlite3");
+    let mut conn = open_db(&path).expect("open db");
+    AccountRepo::upsert(
+        &conn,
+        &Account {
+            id: ACCOUNT_ID.to_owned(),
+            provider: Provider::Gmail,
+            email: "user@example.com".to_owned(),
+            display_name: "Test User".to_owned(),
+            status: AccountStatus::Connected,
+        },
+    )
+    .expect("seed account");
+
+    const THREADS: usize = 12;
+    let thread_id = |index: usize| format!("t{index}");
+    // Pre-index every thread so the body writer's messages foreign key
+    // resolves regardless of phase B progress on the sync connection.
+    for index in 0..THREADS {
+        ThreadRepo::upsert(
+            &conn,
+            &ThreadRecord {
+                id: format!("{ACCOUNT_ID}:{}", thread_id(index)),
+                account_id: ACCOUNT_ID.to_owned(),
+                provider_thread_id: thread_id(index),
+                subject: String::new(),
+                snippet: String::new(),
+                latest_date_ms: 0,
+                sync_order: index as i64,
+            },
+        )
+        .expect("seed thread");
+    }
+
+    let mut fake = FakeGmailApi::new().with_profile("history-42", THREADS as u64);
+    for index in 0..THREADS {
+        let id = thread_id(index);
+        fake = fake.with_thread(Thread {
+            id: id.clone(),
+            history_id: None,
+            messages: vec![inline_msg(&format!("m-{id}"), &id, "body")],
+        });
+    }
+
+    // A dedicated writer thread keeps body-store writes in flight for the
+    // whole phase C run, so the two connections genuinely contend.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_path = path.clone();
+    let writer_passes = Arc::new(AtomicUsize::new(0));
+    let passes = Arc::clone(&writer_passes);
+    let writer = std::thread::spawn(move || {
+        let writer_conn = open_db(&writer_path).expect("body writer open_db");
+        while !writer_stop.load(Ordering::Relaxed) {
+            for index in 0..THREADS {
+                let id = thread_id(index);
+                let thread = Thread {
+                    id: id.clone(),
+                    history_id: None,
+                    messages: vec![inline_msg(&format!("m-{id}"), &id, "body")],
+                };
+                store_thread_bodies(&writer_conn, ACCOUNT_ID, &id, &thread)
+                    .expect("body store write must not hit SQLITE_BUSY");
+            }
+            passes.fetch_add(1, Ordering::Relaxed);
+            // Yield the write lock between passes: a hot loop would starve
+            // phase C's transactions and stretch the test to tens of seconds.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut conn, ACCOUNT_ID, &NullSink)
+            .with_background_pace(std::time::Duration::ZERO)
+            // A short burst pace keeps phase C overlapping the writer long
+            // enough to exercise real lock contention without slowing the test.
+            .with_burst_pace(std::time::Duration::from_millis(25));
+        sync.run().await.expect("phase C must not hit SQLITE_BUSY")
+    };
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("body writer thread");
+
+    assert!(
+        writer_passes.load(Ordering::Relaxed) > 0,
+        "body writer must complete at least one pass so the contention is real"
+    );
+    assert_eq!(report.threads_indexed, THREADS as u64);
+    for index in 0..THREADS {
+        let id = thread_id(index);
+        let dated: i64 = conn
+            .query_row(
+                "SELECT latest_date_ms FROM threads WHERE id = ?1",
+                params![format!("{ACCOUNT_ID}:{id}")],
+                |row| row.get(0),
+            )
+            .expect("thread row");
+        assert!(dated > 0, "thread {id} must be dated by phase C");
+        let cached = cached_thread_bodies(&conn, ACCOUNT_ID, &id).expect("cached bodies");
+        assert_eq!(
+            cached,
+            Some(1),
+            "thread {id} must keep its cached body through the metadata upserts"
+        );
+    }
 }

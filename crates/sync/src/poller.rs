@@ -69,11 +69,21 @@ impl<'a, A: GmailApi> SyncPoller<'a, A> {
         if !bypass_backoff {
             if let Some(until) = state.backoff_until_ms {
                 if until > now_ms {
+                    tracing::info!(
+                        account_id = self.account_id,
+                        backoff_until_ms = until,
+                        "incremental poll skipped; backoff window active"
+                    );
                     return Ok(PollOutcome::BackingOff { until_ms: until });
                 }
             }
             if let Some(next) = state.next_poll_at_ms {
                 if next > now_ms {
+                    tracing::info!(
+                        account_id = self.account_id,
+                        next_poll_at_ms = next,
+                        "incremental poll skipped; not due yet"
+                    );
                     return Ok(PollOutcome::NotDue {
                         next_poll_at_ms: next,
                     });

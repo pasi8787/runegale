@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     LabelRecord, MessageRecord, MessageSummary, PageCursor, PartRecord, StoreError, SyncState,
-    ThreadListItem, ThreadRecord, ThreadSummary,
+    ThreadListItem, ThreadMessage, ThreadRecord, ThreadSummary,
 };
 
 const UNREAD_LABEL_ID: &str = "UNREAD";
@@ -410,6 +410,41 @@ impl MessageRepo {
                     .parse()
                     .map_err(|_| StoreError::InvalidValue(parse_status))?,
             });
+        }
+        Ok(out)
+    }
+
+    /// Thread contents for the reading pane (#69): every message with its
+    /// stored raw MIME, newest first. The DTO layer re-parses `raw` for
+    /// bodies and attachments, so part rows are not fetched here; they were
+    /// a dead per-message query.
+    pub fn list_full_by_thread(
+        conn: &Connection,
+        account_id: &str,
+        provider_thread_id: &str,
+    ) -> Result<Vec<ThreadMessage>, StoreError> {
+        // Resolve through (account, provider id): the IPC boundary speaks
+        // provider thread ids, and the account scoping keeps a guessed
+        // provider id from reading another account's thread.
+        let thread_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM threads WHERE account_id = ?1 AND provider_thread_id = ?2",
+                params![account_id, provider_thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(thread_id) = thread_id else {
+            return Ok(Vec::new());
+        };
+        let summaries = Self::list_by_thread(conn, &thread_id)?;
+        let mut out = Vec::with_capacity(summaries.len());
+        for summary in summaries {
+            let raw = conn.query_row(
+                "SELECT raw FROM messages WHERE id = ?1",
+                params![summary.id],
+                |row| row.get::<_, Option<Vec<u8>>>(0),
+            )?;
+            out.push(ThreadMessage { summary, raw });
         }
         Ok(out)
     }

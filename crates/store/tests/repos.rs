@@ -580,6 +580,59 @@ fn part_and_label_repos_round_trip() {
     assert_eq!(state.progress_json, "{}");
 }
 #[test]
+fn thread_get_returns_messages_newest_first() {
+    let (_db, conn) = setup();
+    seed_account(&conn, "acc-1");
+    seed_thread(&conn, "acc-1", "thr-1", 3_000);
+    seed_thread(&conn, "acc-1", "thr-other", 9_000);
+
+    let seed_full_message = |provider_id: &str, date_ms: i64, thread_id: &str| -> i64 {
+        MessageRepo::upsert(
+            &conn,
+            &MessageRecord {
+                account_id: "acc-1".to_string(),
+                thread_id: thread_id.to_string(),
+                provider_message_id: provider_id.to_string(),
+                subject: format!("Re: {provider_id}"),
+                senders: vec!["alice@example.com".to_string()],
+                date_ms,
+                snippet: "snippet".to_string(),
+                raw: Some(format!("raw-{provider_id}").into_bytes()),
+                raw_state: RawState::Stored,
+                parse_status: ParseStatus::Parsed,
+            },
+        )
+        .expect("seed full message")
+    };
+    seed_full_message("gmsg-old", 1_000, "thr-1");
+    let new_id = seed_full_message("gmsg-new", 3_000, "thr-1");
+    let other_id = seed_full_message("gmsg-other", 9_000, "thr-other");
+
+    let messages =
+        MessageRepo::list_full_by_thread(&conn, "acc-1", "prov-thr-1").expect("list full thread");
+    assert_eq!(
+        messages.len(),
+        2,
+        "messages from other threads never leak into the read"
+    );
+    let provider_ids: Vec<&str> = messages
+        .iter()
+        .map(|m| m.summary.provider_message_id.as_str())
+        .collect();
+    assert_eq!(provider_ids, ["gmsg-new", "gmsg-old"], "newest first");
+    assert_eq!(messages[0].raw.as_deref(), Some("raw-gmsg-new".as_bytes()));
+    assert_eq!(messages[0].summary.date_ms, 3_000);
+    assert_eq!(messages[1].summary.date_ms, 1_000);
+
+    assert_eq!(messages[1].summary.date_ms, 1_000);
+    assert_ne!(other_id, new_id);
+
+    let foreign =
+        MessageRepo::list_full_by_thread(&conn, "acc-other", "prov-thr-1").expect("foreign read");
+    assert!(foreign.is_empty(), "another account's thread never leaks");
+}
+
+#[test]
 fn account_list_returns_all_accounts_ordered_by_email() {
     let (_db, conn) = setup();
     assert!(AccountRepo::list(&conn).expect("list accounts").is_empty());
