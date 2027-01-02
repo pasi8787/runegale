@@ -428,3 +428,32 @@ fn migration_0004_backfill_stays_linear_at_scale() {
         "40k rows must get unique 0..n-1 orders in insertion order"
     );
 }
+
+#[test]
+fn open_db_waits_out_a_locked_database_instead_of_erroring_sqlite_busy() {
+    // A fresh open must set busy_timeout before any write-capable statement
+    // (the journal_mode pragma and the migration writes included), so an
+    // opener racing a concurrent writer waits instead of failing with
+    // SQLITE_BUSY at the default 0 ms timeout.
+    let db = TempDb::new();
+    let holder = Connection::open(db.path()).expect("open holder");
+    holder
+        .execute_batch("BEGIN EXCLUSIVE")
+        .expect("take exclusive lock");
+    let releaser = std::thread::spawn({
+        let holder = holder;
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        }
+    });
+    let started = Instant::now();
+    let conn = open_db(db.path()).expect("open_db must busy-wait, not error");
+    let elapsed = started.elapsed();
+    releaser.join().expect("release thread");
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "open_db must wait out the exclusive lock; returned after {elapsed:?}"
+    );
+    drop(conn);
+}

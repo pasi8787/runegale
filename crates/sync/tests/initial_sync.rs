@@ -6,7 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::{params, Connection};
@@ -18,8 +19,8 @@ use runegale_gmail::api::{
 };
 use runegale_store::{open_db, AccountRepo, SyncStateRepo, ThreadRecord, ThreadRepo};
 use runegale_sync::{
-    IncrementalSync, InitialCursor, InitialPhase, InitialSync, PollOutcome, ProgressEvent,
-    ProgressSink, SyncError, SyncPoller,
+    cached_thread_bodies, store_thread_bodies, IncrementalSync, InitialCursor, InitialPhase,
+    InitialSync, PollOutcome, ProgressEvent, ProgressSink, SyncError, SyncPoller,
 };
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -1927,4 +1928,111 @@ async fn malformed_initial_cursor_blocks_incremental_polling() {
         "an unparseable initial cursor must count as an incomplete initial sync"
     );
     assert_eq!(fake.history_call_count(), 0);
+}
+
+#[tokio::test]
+async fn phase_c_writes_concurrent_with_body_store_writes_without_sqlite_busy() {
+    // Production contention (#69 follow-up): phase C commits one metadata
+    // transaction per thread on the sync connection while on-open body
+    // fetches store message bodies on their own short-lived connection.
+    // Both writers must complete through WAL + the busy_timeout set inside
+    // open_db instead of failing with SQLITE_BUSY.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("sync.sqlite3");
+    let mut conn = open_db(&path).expect("open db");
+    AccountRepo::upsert(
+        &conn,
+        &Account {
+            id: ACCOUNT_ID.to_owned(),
+            provider: Provider::Gmail,
+            email: "user@example.com".to_owned(),
+            display_name: "Test User".to_owned(),
+            status: AccountStatus::Connected,
+        },
+    )
+    .expect("seed account");
+
+    const THREADS: usize = 12;
+    let thread_id = |index: usize| format!("t{index}");
+    // Pre-index every thread so the body writer's messages foreign key
+    // resolves regardless of phase B progress on the sync connection.
+    for index in 0..THREADS {
+        ThreadRepo::upsert(
+            &conn,
+            &ThreadRecord {
+                id: format!("{ACCOUNT_ID}:{}", thread_id(index)),
+                account_id: ACCOUNT_ID.to_owned(),
+                provider_thread_id: thread_id(index),
+                subject: String::new(),
+                snippet: String::new(),
+                latest_date_ms: 0,
+                sync_order: index as i64,
+            },
+        )
+        .expect("seed thread");
+    }
+
+    let mut fake = FakeGmailApi::new().with_profile("history-42", THREADS as u64);
+    for index in 0..THREADS {
+        let id = thread_id(index);
+        fake = fake.with_thread(Thread {
+            id: id.clone(),
+            history_id: None,
+            messages: vec![inline_msg(&format!("m-{id}"), &id, "body")],
+        });
+    }
+
+    // A dedicated writer thread keeps body-store writes in flight for the
+    // whole phase C run, so the two connections genuinely contend.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop);
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || {
+        let writer_conn = open_db(&writer_path).expect("body writer open_db");
+        while !writer_stop.load(Ordering::Relaxed) {
+            for index in 0..THREADS {
+                let id = thread_id(index);
+                let thread = Thread {
+                    id: id.clone(),
+                    history_id: None,
+                    messages: vec![inline_msg(&format!("m-{id}"), &id, "body")],
+                };
+                store_thread_bodies(&writer_conn, ACCOUNT_ID, &id, &thread)
+                    .expect("body store write must not hit SQLITE_BUSY");
+            }
+            // Yield the write lock between passes: a hot loop would starve
+            // phase C's transactions and stretch the test to tens of seconds.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+
+    let report = {
+        let mut sync = InitialSync::new(&fake, &mut conn, ACCOUNT_ID, &NullSink)
+            .with_background_pace(std::time::Duration::ZERO)
+            // A short burst pace keeps phase C overlapping the writer long
+            // enough to exercise real lock contention without slowing the test.
+            .with_burst_pace(std::time::Duration::from_millis(25));
+        sync.run().await.expect("phase C must not hit SQLITE_BUSY")
+    };
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("body writer thread");
+
+    assert_eq!(report.threads_indexed, THREADS as u64);
+    for index in 0..THREADS {
+        let id = thread_id(index);
+        let dated: i64 = conn
+            .query_row(
+                "SELECT latest_date_ms FROM threads WHERE id = ?1",
+                params![format!("{ACCOUNT_ID}:{id}")],
+                |row| row.get(0),
+            )
+            .expect("thread row");
+        assert!(dated > 0, "thread {id} must be dated by phase C");
+        let cached = cached_thread_bodies(&conn, ACCOUNT_ID, &id).expect("cached bodies");
+        assert_eq!(
+            cached,
+            Some(1),
+            "thread {id} must keep its cached body through the metadata upserts"
+        );
+    }
 }

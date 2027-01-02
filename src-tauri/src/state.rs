@@ -25,7 +25,6 @@ const DB_FILE_NAME: &str = "runegale.sqlite3";
 // 6,000-units/min ceiling, so the per-call prefetch budget caps a burst at
 // 5 x 120 = 600 units regardless of how many ids the view passes.
 pub const PREFETCH_MAX_THREADS: usize = 5;
-const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 const INITIAL_RETRY_BASE: Duration = Duration::from_secs(30);
 const INITIAL_RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -41,7 +40,6 @@ impl AppState {
     pub fn new(data_dir: &Path) -> Result<Self, AppStateError> {
         std::fs::create_dir_all(data_dir)?;
         let conn = open_db(&data_dir.join(DB_FILE_NAME))?;
-        conn.busy_timeout(DB_BUSY_TIMEOUT)?;
         let db = Arc::new(Mutex::new(conn));
         // An absent client id or secret stays empty; the flow rejects them
         // with `missing_client_id`/`missing_client_secret` instead of failing
@@ -114,14 +112,15 @@ impl std::fmt::Display for AppStateError {
 /// Owns the background sync tasks: resumable initial sync plus the 30 s
 /// incremental poller for every account that holds credentials (#62).
 pub struct SyncEngine {
-    // A dedicated connection behind an async mutex: the background tasks are
-    // `Send` futures, so they cannot hold the commands' std mutex guard
-    // across await points. WAL plus a busy timeout absorbs the write
+    // A dedicated connection behind an async mutex for the short, purely
+    // synchronous operations (account lookups, status writes, startup list).
+    // WAL plus the busy timeout set inside `open_db` absorbs the write
     // contention with the commands' connection.
     //
-    // The initial sync and every read-open path bypass this mutex with
-    // short-lived connections (#69): phase C paces one metadata call per
-    // second, so a held lock would strand on-open body fetches for hours.
+    // Every network path — initial sync (#69), incremental ticks, and both
+    // check-now entry points — bypasses this mutex with its own short-lived
+    // connection: holding the engine-wide lock across network latency would
+    // strand on-open body fetches and UI check-nows behind it.
     db: tokio::sync::Mutex<Connection>,
     db_path: PathBuf,
     vault: Arc<CredentialManagerVault>,
@@ -145,7 +144,6 @@ impl SyncEngine {
         client_secret: String,
     ) -> Result<Self, AppStateError> {
         let conn = open_db(&data_dir.join(DB_FILE_NAME))?;
-        conn.busy_timeout(DB_BUSY_TIMEOUT)?;
         Ok(Self {
             db: tokio::sync::Mutex::new(conn),
             db_path: data_dir.join(DB_FILE_NAME),
@@ -263,11 +261,7 @@ impl SyncEngine {
             ))
             .await;
             let now_ms = system_time_ms() as i64;
-            let outcome = {
-                let mut conn = self.db.lock().await;
-                let mut poller = SyncPoller::new(&api, &mut conn, &account_id);
-                poller.tick(now_ms).await
-            };
+            let outcome = self.run_poll(&account_id, &api, now_ms, false).await;
             match outcome {
                 Ok(PollOutcome::Applied { .. }) => {
                     self.set_status(&account_id, AccountStatus::UpToDate).await;
@@ -361,9 +355,26 @@ impl SyncEngine {
     }
 
     fn open_db_conn(&self) -> Result<Connection, rusqlite::Error> {
-        let conn = open_db(&self.db_path)?;
-        conn.busy_timeout(DB_BUSY_TIMEOUT)?;
-        Ok(conn)
+        open_db(&self.db_path)
+    }
+
+    /// Runs one incremental poll (scheduled tick or manual check-now) on a
+    /// dedicated short-lived connection, so the engine-wide [`Self::db`] mutex
+    /// is never held across the poller's network awaits.
+    async fn run_poll<A: GmailApi>(
+        &self,
+        account_id: &str,
+        api: &A,
+        now_ms: i64,
+        bypass_schedule: bool,
+    ) -> Result<PollOutcome, SyncError> {
+        let mut conn = self.open_db_conn().map_err(SyncError::Sql)?;
+        let mut poller = SyncPoller::new(api, &mut conn, account_id);
+        if bypass_schedule {
+            poller.check_now(now_ms).await
+        } else {
+            poller.tick(now_ms).await
+        }
     }
 
     fn account_row(&self, account_id: &str) -> Result<Option<Account>, runegale_store::StoreError> {
@@ -635,13 +646,13 @@ impl SyncEngine {
             return Err(SyncCheckError::ReauthRequired);
         }
         let api = self.client_for(&account);
-        let mut conn = self.db.lock().await;
-        let mut poller = SyncPoller::new(&api, &mut conn, account_id);
         let now_ms = system_time_ms() as i64;
-        poller.check_now(now_ms).await.map_err(|error| {
-            tracing::warn!(error = %error, "account check now failed");
-            SyncCheckError::Sync(error)
-        })
+        self.run_poll(account_id, &api, now_ms, true)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "account check now failed");
+                SyncCheckError::Sync(error)
+            })
     }
 
     pub async fn check_now_all(&self) -> Result<Vec<CheckNowEntry>, SyncCheckError> {
@@ -662,7 +673,10 @@ impl SyncEngine {
             .zip(&clients)
             .map(|(account, client)| (account.id.as_str(), client))
             .collect();
-        let mut conn = self.db.lock().await;
+        let mut conn = self.open_db_conn().map_err(|error| {
+            tracing::warn!(error = %error, "check now all database connection failed");
+            SyncCheckError::Sync(SyncError::Sql(error))
+        })?;
         let now_ms = system_time_ms() as i64;
         Ok(check_now_all(&mut conn, &targets, now_ms).await)
     }
@@ -856,7 +870,7 @@ mod tests {
     use super::*;
     use runegale_domain::Provider;
     use runegale_gmail::api::{HistoryPage, Label, Message, MessagePage, Profile, ThreadPage};
-    use runegale_store::{ThreadRecord, ThreadRepo};
+    use runegale_store::{SyncStateRepo, ThreadRecord, ThreadRepo};
 
     fn api_error(code: ApiErrorCode) -> SyncError {
         SyncError::Api(ApiError::new(code, BTreeMap::new()))
@@ -1435,7 +1449,13 @@ mod tests {
             _start_history_id: &str,
             _page_token: Option<&str>,
         ) -> Result<HistoryPage, ApiError> {
-            unreachable!("history is not used")
+            // Empty page: the initial-sync tests never poll, but the
+            // incremental-poll test drives this fake through list_history.
+            Ok(HistoryPage {
+                history: vec![],
+                history_id: None,
+                next_page_token: None,
+            })
         }
     }
 
@@ -1466,6 +1486,54 @@ mod tests {
         .await
         .expect("initial sync must run on its own connection, not the engine db lock");
         assert!(matches!(outcome, InitialOutcome::Done));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn incremental_poll_does_not_hold_the_engine_db_lock_across_network() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine =
+            SyncEngine::new(dir.path(), "client".to_owned(), "secret".to_owned()).expect("engine");
+        {
+            let conn = engine.db.lock().await;
+            AccountRepo::upsert(
+                &conn,
+                &Account {
+                    id: "acct-1".to_owned(),
+                    provider: Provider::Gmail,
+                    email: "user@example.com".to_owned(),
+                    display_name: "User".to_owned(),
+                    status: AccountStatus::Connected,
+                },
+            )
+            .expect("seed account");
+            SyncStateRepo::ensure(&conn, "acct-1").expect("sync state");
+            // A completed initial cursor plus a history id let the poller
+            // reach the network (list_history) instead of short-circuiting
+            // on NeedsInitialSync.
+            SyncStateRepo::save_cursor(
+                &conn,
+                "acct-1",
+                Some("hist-0"),
+                Some(r#"{"completed":true}"#),
+                "{}",
+            )
+            .expect("seed cursor");
+        }
+        // Stands in for any other task holding the engine-wide connection
+        // while this poll's network call is in flight: the poll must not
+        // queue behind the lock, nor hold it across the await.
+        let held = engine.db.lock().await;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.run_poll("acct-1", &FakeInitialApi, system_time_ms() as i64, true),
+        )
+        .await
+        .expect("incremental poll must not strand behind the engine db lock");
+        assert!(matches!(
+            outcome.expect("poll succeeds on its own connection"),
+            PollOutcome::UpToDate
+        ));
         drop(held);
     }
 
